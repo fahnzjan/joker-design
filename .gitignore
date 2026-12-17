@@ -2,6 +2,7 @@
 
 # dependencies
 /node_modules
+/admin/node_modules
 /.pnp
 .pnp.*
 .yarn/*
@@ -15,10 +16,13 @@
 
 # next.js
 /.next/
+/admin/.next/
 /out/
+/admin/out/
 
 # production
 /build
+/admin/build
 
 # misc
 .DS_Store
@@ -39,3 +43,12 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+!.vscode/
+!.vscode/settings.json
+!.vscode/extensions.json
+
+# Local Go image service
+/backend/config.local.json
+/backend/backend
+
+/backend/data/
