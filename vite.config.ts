@@ -13,17 +13,7 @@ export default defineConfig({
     env: {
       builtin: true,
     },
-    ignorePatterns: [
-      ".next/**",
-      "out/**",
-      "build/**",
-      "next-env.d.ts",
-      "admin/.next/**",
-      "admin/out/**",
-      "admin/build/**",
-      "admin/next-env.d.ts",
-      "admin/node_modules/**",
-    ],
+    ignorePatterns: [".next/**", "out/**", "build/**", "next-env.d.ts", "admin/**"],
     rules: {
       "no-array-constructor": "error",
       "no-unused-expressions": "error",

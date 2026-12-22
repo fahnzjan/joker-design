@@ -1,42 +1,131 @@
+import type { Draft } from "./workflow";
+
 export const imageAPI = "/api/mira";
 
-export type Model = { id: string; label: string; image: boolean; edits?: boolean };
+export type Frame = { ratio: string; pixels?: string; custom?: boolean };
+export type ModelOption = {
+  frames?: Frame[];
+  code: string;
+  edit: boolean;
+  use_default?: boolean;
+  quality_label?: string;
+  tier?: string;
+  ratio?: string;
+  pixels?: string;
+};
+export type Model = { id: string; variant: string; label: string; options: ModelOption[] };
 
+const code = /^[a-f0-9]{32}$/;
 export function parseModels(payload: { data?: unknown }): Model[] {
-  if (!Array.isArray(payload?.data))
-    throw new Error("未找到 data 模型列表，请检查服务是否兼容 OpenAI /models 接口。");
-  const models = new Map<string, Model>();
+  if (!Array.isArray(payload?.data)) throw new Error("模型列表格式有误。");
+  const models: Model[] = [];
+  const seen = new Set<string>();
   for (const item of payload.data) {
-    if (typeof item?.id !== "string" || !item.id.trim()) continue;
-    const id = item.id.trim();
-    const label = [item.display_name, item.name, id].find(
-      (value) => typeof value === "string" && value.trim(),
+    if (
+      typeof item?.id !== "string" ||
+      !item.id.trim() ||
+      !code.test(item.variant) ||
+      seen.has(item.variant) ||
+      !Array.isArray(item.options)
+    )
+      continue;
+    const options = item.options.filter(
+      (o: ModelOption) =>
+        o &&
+        code.test(o.code) &&
+        typeof o.edit === "boolean" &&
+        (o.use_default === true || o.tier || o.quality_label || o.ratio) &&
+        (o.frames === undefined ||
+          (Array.isArray(o.frames) &&
+            o.frames.every(
+              (f) =>
+                f &&
+                typeof f.ratio === "string" &&
+                /^[1-9]\d{0,4}:[1-9]\d{0,4}$/.test(f.ratio) &&
+                (f.pixels === undefined || /^[1-9]\d{0,4}x[1-9]\d{0,4}$/.test(f.pixels)),
+            ))),
     );
-    const routes = item.supported_endpoint_types;
-    const knownRoutes = Array.isArray(routes) && routes.length > 0;
-    const generates =
-      knownRoutes && (routes.includes("image-generation") || routes.includes("openai-image"));
-    if (knownRoutes && !generates) continue;
-    const image = generates || /image|dall-e|flux|绘图|生图/i.test(id + " " + label);
-    models.set(id, {
-      id,
-      label,
-      image,
-      edits: knownRoutes
-        ? routes.includes("image-edit") || routes.includes("openai-image")
-        : undefined,
-    });
+    if (!options.length) continue;
+    seen.add(item.variant);
+    const label = [item.id, item.provider].filter(Boolean).join(" · ");
+    models.push({ id: item.id, variant: item.variant, label, options });
   }
-  if (!models.size) throw new Error("没有可用的图片模型，请联系管理员。");
-  return [...models.values()].sort((a, b) => Number(b.image) - Number(a.image));
+  const labels = models.map((m) => m.label);
+  for (const model of models) {
+    if (labels.indexOf(model.label) !== labels.lastIndexOf(model.label))
+      model.label += " · " + model.variant.slice(0, 6);
+  }
+  return models;
 }
 
-export function preferredModel(models: Model[], id = "") {
+export function modelsForMode(models: Model[], edit: boolean): Model[] {
+  return models
+    .map((m) => ({ ...m, options: m.options.filter((o) => o.edit === edit) }))
+    .filter((m) => m.options.length);
+}
+
+export function optionLabel(option: ModelOption) {
+  if (option.use_default) return "上游默认";
+  return [option.quality_label, option.tier].filter(Boolean).join(" · ") || "按尺寸";
+}
+
+// Older catalogs have a single fixed size per option. Keep each wire mapping
+// and its code, but show one quality button for equivalent legacy rows.
+function sameQuality(a: ModelOption, b: ModelOption) {
   return (
-    models.find((item) => item.id === id) ??
-    models.find((item) => item.id === "gpt-image-2") ??
-    models[0]
+    a.edit === b.edit &&
+    !!a.use_default === !!b.use_default &&
+    (a.quality_label || "") === (b.quality_label || "") &&
+    (a.tier || "") === (b.tier || "")
   );
+}
+
+export function qualities(model: Model) {
+  return model.options.filter((item, i, all) => all.findIndex((o) => sameQuality(o, item)) === i);
+}
+
+export function framesFor(model: Model, option: ModelOption) {
+  const frames = new Map<string, Frame & { option: ModelOption }>();
+  for (const o of model.options) {
+    if (!sameQuality(o, option)) continue;
+    const items: Frame[] = o.frames ?? (o.ratio ? [{ ratio: o.ratio, pixels: o.pixels }] : []);
+    if (!o.ratio && !items.some((f) => f.pixels)) frames.set("", { ratio: "", option: o });
+    for (const f of items) {
+      const previous = frames.get(f.ratio);
+      if (!previous || (previous.custom && !f.custom)) frames.set(f.ratio, { ...f, option: o });
+    }
+  }
+  return [...frames.values()];
+}
+
+export function choice(model: Model, option: ModelOption, requested?: string) {
+  const ratio =
+    requested || option.ratio || option.frames?.find((f) => f.pixels && !f.custom)?.ratio || "";
+  const frame = framesFor(model, option).find((f) => f.ratio === ratio);
+  return {
+    model: model.id,
+    variant: model.variant,
+    option: (frame?.option ?? option).code,
+    ratio,
+    resolution: option.tier || "",
+  };
+}
+
+// Preserve an explicit frame even if a newly selected channel cannot encode it.
+// The composer then asks the user to choose instead of submitting a square.
+export function selectDraft(models: Model[], draft: Draft): Draft {
+  const candidates = draft.model ? models.filter((m) => m.id === draft.model) : models;
+  const model = draft.variant
+    ? candidates.find((m) => m.variant === draft.variant)
+    : draft.model && candidates.length > 1
+      ? undefined
+      : candidates[0];
+  if (!model) return { ...draft, option: "" };
+  const option =
+    model.options.find((o) => o.code === draft.option) ??
+    model.options.find((o) => o.tier && o.tier === draft.resolution) ??
+    model.options[0];
+  return { ...draft, ...choice(model, option, draft.ratio) };
 }
 
 export async function listModels(signal: AbortSignal): Promise<Model[]> {

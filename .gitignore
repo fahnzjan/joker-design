@@ -52,3 +52,5 @@ next-env.d.ts
 /backend/backend
 
 /backend/data/
+/backend/.postgres/
+/backend/.whisper/

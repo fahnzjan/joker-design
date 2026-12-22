@@ -6,8 +6,9 @@ import { imageAPI } from "./models";
 export type User = { id: string; name: string; admin: boolean; disabled: boolean };
 type Session = { user: User | null; setup: boolean };
 
-export async function api<T>(path: string, body?: object): Promise<T> {
+export async function api<T>(path: string, body?: object, signal?: AbortSignal): Promise<T> {
   const response = await fetch(imageAPI + path, {
+    signal,
     method: body ? "POST" : "GET",
     cache: "no-store",
     redirect: "error",

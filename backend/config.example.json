@@ -1,4 +1,5 @@
 {
+  "database_url": "",
   "base_url": "https://subrouter.ai/v1",
   "api_key": ""
 }

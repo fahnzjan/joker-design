@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"crypto/pbkdf2"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -14,6 +16,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func respond(w http.ResponseWriter, value any) {
@@ -21,8 +25,14 @@ func respond(w http.ResponseWriter, value any) {
 	w.Header().Set("Cache-Control", "no-store")
 	json.NewEncoder(w).Encode(value)
 }
+
 func decode(w http.ResponseWriter, r *http.Request, dst any) bool {
-	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10))
+	limit := int64(128 << 10)
+	if r.URL.Path == "/admin/tokens" {
+		// One authenticated save may include hundreds of explicit combinations across models.
+		limit = 4 << 20
+	}
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	d.DisallowUnknownFields()
 	if d.Decode(dst) != nil || d.Decode(&struct{}{}) != io.EOF {
 		fail(w, 400, "请求格式有误。")
@@ -30,6 +40,7 @@ func decode(w http.ResponseWriter, r *http.Request, dst any) bool {
 	}
 	return true
 }
+
 func passwordHash(password, salt string) string {
 	hash, err := pbkdf2.Key(sha256.New, password, []byte(salt), 600000, 32)
 	if err != nil {
@@ -37,11 +48,13 @@ func passwordHash(password, salt string) string {
 	}
 	return hex.EncodeToString(hash)
 }
+
 func validPassword(p string) bool       { return p != "" && len(p) <= 256 }
 func validMemberPassword(p string) bool { return validPassword(p) && utf8.RuneCountInString(p) >= 10 }
 func validName(name string) bool {
 	return name != "" && utf8.RuneCountInString(name) <= 40 && !strings.ContainsAny(name, "\r\n\t")
 }
+
 func equal(a, b string) bool { return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
 
 func adminRoute(r *http.Request) bool {
@@ -57,33 +70,39 @@ func sessionCookie(r *http.Request) *http.Cookie {
 	return c
 }
 
-// Caller holds db.mu. Renaming a cookie must not move a session between sites.
-func (db *store) cookieID(r *http.Request) string {
+// Only a digest of the random cookie is stored on disk.
+func sessionKey(token string) string {
+	digest := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(digest[:])
+}
+
+func cookieID(r *http.Request) string {
 	if c, err := r.Cookie(sessionCookie(r).Name); err == nil {
-		if sess, ok := db.sessions[c.Value]; ok && sess.staff == adminRoute(r) {
-			return c.Value
-		}
+		return sessionKey(c.Value)
 	}
 	return ""
 }
-func (db *store) current(r *http.Request) *user {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	id := db.cookieID(r)
-	sess, ok := db.sessions[id]
-	if ok && time.Now().Before(sess.expires) {
-		for _, entry := range db.Users {
-			if entry.ID == sess.uid && entry.Admin == sess.staff && !entry.Disabled {
-				return &entry.user
-			}
-		}
+
+func (db *store) current(r *http.Request) (*user, error) {
+	id := cookieID(r)
+	if id == "" {
+		return nil, nil
 	}
-	delete(db.sessions, id)
-	return nil
+	var u user
+	err := db.pool.QueryRow(r.Context(), `SELECT u.id,u.name,u.admin FROM mira_sessions s JOIN mira_users u ON u.id=s.user_id
+ WHERE s.digest=$1 AND s.staff=$2 AND s.staff=u.admin AND NOT u.disabled AND s.expires_at>now()`, id, adminRoute(r)).Scan(&u.ID, &u.Name, &u.Admin)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return &u, err
 }
+
 func (db *store) required(admin bool, handler func(http.ResponseWriter, *http.Request, user)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		u := db.current(r)
+		u, err := db.current(r)
+		if dbFailed(w, err) {
+			return
+		}
 		if u == nil {
 			fail(w, 401, "请先登录。")
 			return
@@ -95,22 +114,84 @@ func (db *store) required(admin bool, handler func(http.ResponseWriter, *http.Re
 		handler(w, r, *u)
 	}
 }
+
 func (db *store) status(w http.ResponseWriter, r *http.Request) {
-	u := db.current(r)
-	db.mu.Lock()
-	setup := r.URL.Path == "/admin/session" && len(db.Users) == 0
-	db.mu.Unlock()
+	u, err := db.current(r)
+	if dbFailed(w, err) {
+		return
+	}
+	var setup bool
+	if r.URL.Path == "/admin/session" && dbFailed(w, db.pool.QueryRow(r.Context(), "SELECT NOT EXISTS(SELECT FROM mira_users)").Scan(&setup)) {
+		return
+	}
 	respond(w, map[string]any{"user": u, "setup": setup})
 }
+
+func logoutSession(ctx context.Context, tx pgx.Tx, r *http.Request) error {
+	_, err := tx.Exec(ctx, "DELETE FROM mira_sessions WHERE (digest=$1 AND staff=$2) OR expires_at<=now()", cookieID(r), adminRoute(r))
+	return err
+}
+
 func (db *store) logout(w http.ResponseWriter, r *http.Request) {
-	db.mu.Lock()
-	delete(db.sessions, db.cookieID(r))
-	db.mu.Unlock()
+	err := pgx.BeginFunc(r.Context(), db.pool, func(tx pgx.Tx) error { return logoutSession(r.Context(), tx, r) })
+	if dbFailed(w, err) {
+		return
+	}
 	cookie := sessionCookie(r)
 	cookie.MaxAge = -1
 	http.SetCookie(w, cookie)
 	respond(w, true)
 }
+
+func (db *store) limited(times *[]time.Time) bool {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	now := time.Now()
+	*times = slices.DeleteFunc(*times, func(t time.Time) bool { return now.Sub(t) > time.Minute })
+	if len(*times) >= 15 {
+		return true
+	}
+	*times = append(*times, now)
+	return false
+}
+
+func insertAccount(ctx context.Context, tx pgx.Tx, a account) error {
+	_, err := tx.Exec(ctx, `INSERT INTO mira_users(id,name,folded_name,sort_key,admin,disabled,salt,password_hash)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, a.ID, a.Name, folded(a.Name), sortKey(a.Name), a.Admin, a.Disabled, a.Salt, a.Hash)
+	return err
+}
+
+func insertSession(ctx context.Context, tx pgx.Tx, digest string, s session) error {
+	_, err := tx.Exec(ctx, `INSERT INTO mira_sessions(digest,user_id,staff,expires_at) VALUES($1,$2,$3,$4)`, digest, s.UID, s.Staff, s.Expires)
+	return err
+}
+
+// Commit account changes and session rotation together before sending a cookie.
+func (db *store) authenticate(w http.ResponseWriter, r *http.Request, verify func(pgx.Tx) (user, error)) bool {
+	ctx := r.Context()
+	id := randomID()
+	var who user
+	err := pgx.BeginFunc(ctx, db.pool, func(tx pgx.Tx) error {
+		var err error
+		who, err = verify(tx)
+		if err != nil {
+			return err
+		}
+		if err = logoutSession(ctx, tx, r); err != nil {
+			return err
+		}
+		return insertSession(ctx, tx, sessionKey(id), session{Staff: who.Admin, UID: who.ID, Expires: time.Now().Add(24 * time.Hour)})
+	})
+	if dbFailed(w, err) {
+		return false
+	}
+	cookie := sessionCookie(r)
+	cookie.Value, cookie.MaxAge = id, 86400
+	http.SetCookie(w, cookie)
+	respond(w, who)
+	return true
+}
+
 func (db *store) login(w http.ResponseWriter, r *http.Request) {
 	var in struct{ Name, Password, Code string }
 	if !decode(w, r, &in) {
@@ -121,68 +202,54 @@ func (db *store) login(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "请输入有效用户名和密码，密码不能为空且不能超过 256 字节。")
 		return
 	}
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	now := time.Now()
-	db.attempts = slices.DeleteFunc(db.attempts, func(t time.Time) bool { return now.Sub(t) > time.Minute })
-	if len(db.attempts) >= 15 {
+	if db.limited(&db.attempts) {
 		fail(w, 429, "尝试次数过多，请一分钟后再试。")
 		return
 	}
-	db.attempts = append(db.attempts, now)
-	var who user
-	if len(db.Users) == 0 {
-		if !adminRoute(r) {
-			fail(w, 503, "账号服务暂未开放，请稍后再试。")
-			return
-		}
-		if db.setup == "" || !equal(strings.TrimSpace(in.Code), db.setup) {
-			fail(w, 403, "初始化码不正确。")
-			return
-		}
-		who = user{ID: randomID(), Name: in.Name, Admin: true}
-		salt := randomID()
-		next := db.state
-		next.Users = []account{{user: who, Salt: salt, Hash: passwordHash(in.Password, salt)}}
-		if db.save(next) != nil {
-			fail(w, 500, "初始化保存失败。")
-			return
-		}
-		db.setup = ""
-		os.Remove(filepath.Join(db.dir, "setup-code.txt"))
-	} else {
+	ctx := r.Context()
+	initialized := false
+	ok := db.authenticate(w, r, func(tx pgx.Tx) (user, error) {
 		var a account
-		for _, entry := range db.Users {
-			if strings.EqualFold(entry.Name, in.Name) {
-				a = entry
-				break
+		if db.setup != "" {
+			if _, err := tx.Exec(ctx, startupLock); err != nil {
+				return user{}, err
+			}
+			var empty bool
+			if err := tx.QueryRow(ctx, "SELECT NOT EXISTS(SELECT FROM mira_users)").Scan(&empty); err != nil {
+				return user{}, err
+			}
+			if empty {
+				if !adminRoute(r) {
+					return user{}, rejection{503, "账号服务暂未开放，请稍后再试。"}
+				}
+				if !equal(strings.TrimSpace(in.Code), db.setup) {
+					return user{}, rejection{403, "初始化码不正确。"}
+				}
+				a = account{user: user{ID: randomID(), Name: in.Name, Admin: true}, Salt: randomID()}
+				a.Hash = passwordHash(in.Password, a.Salt)
+				initialized = true
+				return a.user, insertAccount(ctx, tx, a)
 			}
 		}
+		err := tx.QueryRow(ctx, `SELECT id,name,admin,disabled,salt,password_hash FROM mira_users WHERE folded_name=$1 FOR SHARE`, folded(in.Name)).Scan(&a.ID, &a.Name, &a.Admin, &a.Disabled, &a.Salt, &a.Hash)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return user{}, err
+		}
 		if !equal(passwordHash(in.Password, a.Salt), a.Hash) || a.Disabled || a.Admin != adminRoute(r) {
-			fail(w, 401, "账号或密码错误，或此账号无法在这里登录。")
-			return
+			return user{}, rejection{401, "账号或密码错误，或此账号无法在这里登录。"}
 		}
-		who = a.user
-	}
-	db.attempts = db.attempts[:len(db.attempts)-1]
-	db.startSession(w, r, who)
-}
-
-// Called with db.mu held after a successful login or registration.
-func (db *store) startSession(w http.ResponseWriter, r *http.Request, who user) {
-	now := time.Now()
-	for id, s := range db.sessions {
-		if now.After(s.expires) {
-			delete(db.sessions, id)
+		return a.user, nil
+	})
+	if ok {
+		if initialized {
+			os.Remove(filepath.Join(db.dir, "setup-code.txt"))
 		}
+		db.mu.Lock()
+		if len(db.attempts) > 0 {
+			db.attempts = db.attempts[:len(db.attempts)-1]
+		}
+		db.mu.Unlock()
 	}
-	delete(db.sessions, db.cookieID(r))
-	id := randomID()
-	db.sessions[id] = session{staff: who.Admin, uid: who.ID, expires: now.Add(24 * time.Hour)}
-	cookie := sessionCookie(r)
-	cookie.Value, cookie.MaxAge = id, 86400
-	http.SetCookie(w, cookie)
-	respond(w, who)
 }
 
 type userInput struct {
@@ -191,25 +258,25 @@ type userInput struct {
 }
 
 func (db *store) register(w http.ResponseWriter, r *http.Request) {
-	// Never accept a role, existing account ID or activation state from a visitor.
 	var in struct{ Name, Password string }
 	if !decode(w, r, &in) {
 		return
 	}
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	if len(db.Users) == 0 {
+	var ready bool
+	if dbFailed(w, db.pool.QueryRow(r.Context(), "SELECT EXISTS(SELECT FROM mira_users)").Scan(&ready)) {
+		return
+	}
+	if !ready {
 		fail(w, 503, "注册暂未开放，请稍后再试。")
 		return
 	}
-	now := time.Now()
-	db.registrations = slices.DeleteFunc(db.registrations, func(t time.Time) bool { return now.Sub(t) > time.Minute })
-	if len(db.registrations) >= 15 {
+	if db.limited(&db.registrations) {
 		fail(w, 429, "注册请求过多，请稍后再试。")
 		return
 	}
-	db.registrations = append(db.registrations, now)
-	db.writeMember(w, userInput{Name: in.Name, Password: in.Password}, func(u user) { db.startSession(w, r, u) })
+	db.authenticate(w, r, func(tx pgx.Tx) (user, error) {
+		return writeMember(r.Context(), tx, userInput{Name: in.Name, Password: in.Password})
+	})
 }
 
 func (db *store) saveUser(w http.ResponseWriter, r *http.Request, admin user) {
@@ -217,54 +284,42 @@ func (db *store) saveUser(w http.ResponseWriter, r *http.Request, admin user) {
 	if !decode(w, r, &in) {
 		return
 	}
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	db.writeMember(w, in, func(u user) { respond(w, u) })
+	var u user
+	err := pgx.BeginFunc(r.Context(), db.pool, func(tx pgx.Tx) error {
+		var err error
+		u, err = writeMember(r.Context(), tx, in)
+		return err
+	})
+	if !dbFailed(w, err) {
+		respond(w, u)
+	}
 }
 
-// Caller holds db.mu. Both entry points enforce the same uniqueness and password rules.
-func (db *store) writeMember(w http.ResponseWriter, in userInput, done func(user)) {
+func writeMember(ctx context.Context, tx pgx.Tx, in userInput) (user, error) {
 	in.Name = strings.TrimSpace(in.Name)
 	if !validName(in.Name) || ((in.ID == "" || in.Password != "") && !validMemberPassword(in.Password)) {
-		fail(w, 400, "用户名限 1–40 字，密码至少 10 位。")
-		return
+		return user{}, rejection{400, "用户名限 1–40 字，密码至少 10 位。"}
 	}
-
-	next := db.state
-	next.Users = slices.Clone(db.Users)
-	i := -1
-	for j, u := range next.Users {
-		if u.ID == in.ID {
-			i = j
-		} else if strings.EqualFold(u.Name, in.Name) {
-			fail(w, 409, "用户名已存在。")
-			return
-		}
+	a := account{user: user{ID: in.ID, Name: in.Name, Disabled: in.Disabled}}
+	if in.Password != "" {
+		a.Salt = randomID()
+		a.Hash = passwordHash(in.Password, a.Salt)
 	}
 	if in.ID == "" {
-		i = len(next.Users)
-		next.Users = append(next.Users, account{user: user{ID: randomID()}})
-	} else if i < 0 || next.Users[i].Admin {
-		fail(w, 400, "只能管理普通用户。")
-		return
+		a.ID = randomID()
+		return a.user, insertAccount(ctx, tx, a)
 	}
-	u := &next.Users[i]
-	u.Name = in.Name
-	u.Disabled = in.Disabled
-	if in.Password != "" {
-		u.Salt = randomID()
-		u.Hash = passwordHash(in.Password, u.Salt)
+	tag, err := tx.Exec(ctx, `UPDATE mira_users SET name=$2,folded_name=$3,sort_key=$4,disabled=$5,
+ salt=coalesce(nullif($6,''),salt),password_hash=coalesce(nullif($7,''),password_hash)
+ WHERE id=$1 AND NOT admin`, in.ID, in.Name, folded(in.Name), sortKey(in.Name), in.Disabled, a.Salt, a.Hash)
+	if err != nil {
+		return user{}, err
 	}
-	if db.save(next) != nil {
-		fail(w, 500, "保存用户失败。")
-		return
+	if tag.RowsAffected() == 0 {
+		return user{}, rejection{400, "只能管理普通用户。"}
 	}
 	if in.Disabled || in.Password != "" {
-		for id, s := range db.sessions {
-			if s.uid == u.ID {
-				delete(db.sessions, id)
-			}
-		}
+		_, err = tx.Exec(ctx, "DELETE FROM mira_sessions WHERE user_id=$1", in.ID)
 	}
-	done(u.user)
+	return a.user, err
 }

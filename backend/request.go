@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -9,76 +10,126 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 )
 
 type fields struct {
+	Ratio  string `json:"ratio,omitempty"`
 	Model  string `json:"model"`
 	Prompt string `json:"prompt"`
-	Size   string `json:"size"`
+	Option string `json:"option,omitempty"`
 	N      int    `json:"n"`
 }
 
 func (f fields) valid() bool {
-	w, h, ok := strings.Cut(f.Size, "x")
-	width, e1 := strconv.Atoi(w)
-	height, e2 := strconv.Atoi(h)
-	return ok && e1 == nil && e2 == nil && width >= 1 && height >= 1 && width <= 4096 && height <= 4096 &&
+	return (f.Ratio == "" || aspect.MatchString(f.Ratio)) && len(f.Option) == 32 &&
 		f.N == 1 && strings.TrimSpace(f.Model) != "" && len(f.Model) <= 256 && strings.TrimSpace(f.Prompt) != "" && utf8.RuneCountInString(f.Prompt) <= 4000
+}
+
+type imageMeta struct {
+	Fields  fields
+	RefData []byte
+	RefKind string
 }
 
 var invalid = errors.New("invalid image parameters")
 
-// Rebuild both request types so no extra provider options, URLs or credentials pass through.
-func imageRequest(r *http.Request, modelID *string) (io.Reader, string, error) {
+func parseImageRequest(r *http.Request, meta *imageMeta) error {
 	typ, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	var f fields
-	var buf bytes.Buffer
 	if r.URL.Path == "/images/generations" {
 		if typ != "application/json" {
-			return nil, "", invalid
+			return invalid
 		}
-		d := json.NewDecoder(io.LimitReader(r.Body, 64<<10))
+		d := json.NewDecoder(r.Body)
 		d.DisallowUnknownFields()
-		if d.Decode(&f) != nil || d.Decode(&struct{}{}) != io.EOF || !f.valid() {
-			return nil, "", invalid
+		if d.Decode(&meta.Fields) != nil || d.Decode(&struct{}{}) != io.EOF || !meta.Fields.valid() {
+			return invalid
 		}
-		*modelID = f.Model
-		err := json.NewEncoder(&buf).Encode(f)
-		return &buf, typ, err
+		return nil
 	}
 	if typ != "multipart/form-data" || r.ParseMultipartForm(12<<20) != nil {
-		return nil, "", invalid
+		return invalid
 	}
 	defer r.MultipartForm.RemoveAll()
 	form := r.MultipartForm
-	f = fields{Model: r.PostFormValue("model"), Prompt: r.PostFormValue("prompt"), Size: r.PostFormValue("size"), N: 1}
-	if !f.valid() || r.PostFormValue("n") != "1" || len(form.File["image"]) != 1 || len(form.File) != 1 || len(form.Value) != 4 {
-		return nil, "", invalid
+	if len(form.File["image"]) != 1 || len(form.File) != 1 {
+		return invalid
 	}
-	*modelID = f.Model
+	for name, values := range form.Value {
+		if len(values) != 1 {
+			return invalid
+		}
+		switch name {
+		case "model", "prompt", "n", "option", "ratio":
+		default:
+			return invalid
+		}
+	}
+	f := fields{Ratio: r.PostFormValue("ratio"), Model: r.PostFormValue("model"), Prompt: r.PostFormValue("prompt"), Option: r.PostFormValue("option"), N: 1}
+	if !f.valid() || r.PostFormValue("n") != "1" {
+		return invalid
+	}
+	meta.Fields = f
 	header := form.File["image"][0]
 	if header.Size > 10<<20 {
-		return nil, "", invalid
+		return invalid
 	}
 	file, err := header.Open()
 	if err != nil {
-		return nil, "", err
+		return err
 	}
 	defer file.Close()
 	data, err := io.ReadAll(file)
 	if err != nil {
-		return nil, "", err
+		return err
 	}
 	kind := http.DetectContentType(data)
 	if kind != "image/jpeg" && kind != "image/png" && kind != "image/webp" {
+		return invalid
+	}
+	meta.RefData = data
+	meta.RefKind = kind
+	return nil
+}
+
+// Rebuild the request from allowlisted fields only. Option codes never leave the service.
+func imageRequest(meta imageMeta, rule imageRule) (*bytes.Buffer, string, error) {
+	if rule.edit() != (len(meta.RefData) > 0) || (rule.edit() && rule.Kind != "edit-multipart" && rule.Kind != "edit-json") {
 		return nil, "", invalid
 	}
+	f := meta.Fields
+	if f.Ratio != "" && (f.Ratio != rule.Ratio || !matchesSize(f.Ratio, rule.Size)) {
+		return nil, "", invalid
+	}
+	params := map[string]string{"model": f.Model, "prompt": f.Prompt}
+	for name, value := range map[string]string{"size": rule.Size, "resolution": rule.Resolution, "quality": rule.Quality} {
+		if value != "" {
+			params[name] = value
+		}
+	}
+	var buf bytes.Buffer
+	if rule.Kind != "edit-multipart" {
+		out := map[string]any{}
+		if !rule.omitN {
+			out["n"] = 1
+		}
+		for k, v := range params {
+			out[k] = v
+		}
+		if rule.Kind == "edit-json" {
+			out["image_urls"] = []string{"data:" + meta.RefKind + ";base64," + base64.StdEncoding.EncodeToString(meta.RefData)}
+		}
+		err := json.NewEncoder(&buf).Encode(out)
+		return &buf, "application/json", err
+	}
+	data, kind := meta.RefData, meta.RefKind
 	writer := multipart.NewWriter(&buf)
-	for name, value := range form.Value {
-		if len(value) != 1 || writer.WriteField(name, value[0]) != nil {
+	if !rule.omitN {
+		params["n"] = "1"
+	}
+	for name, value := range params {
+		if writer.WriteField(name, value) != nil {
 			return nil, "", invalid
 		}
 	}

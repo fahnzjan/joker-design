@@ -13,20 +13,17 @@ import (
 
 func TestAccountsAndRouting(t *testing.T) {
 	dir := t.TempDir()
-	db, err := openStore(dir, mockKey)
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := testStore(t, dir)
+	seedModels(t, db, fixtureModel())
 	const extra = "second-private-mock-key"
 	var expected string
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	up := mockTransport(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+expected || expected == "" {
 			t.Error("wrong token")
 		}
 		fmt.Fprint(w, `{"id":"task_42","status":"pending"}`)
-	}))
-	defer up.Close()
-	h := newService(config{BaseURL: up.URL}, db)
+	})
+	h := newServiceWithTransport(config{BaseURL: "https://mock.invalid"}, db, up)
 	request := func(session, path, body string, status int) *httptest.ResponseRecorder {
 		t.Helper()
 		method := "GET"
@@ -49,7 +46,10 @@ func TestAccountsAndRouting(t *testing.T) {
 		return w
 	}
 	const login = `{"name":"member","password":"password123"}`
-	request("", "/models", "", 401)
+	request("", "/models", "", 200)
+	request("", "/images/edits", "{}", 401)
+	request("", "/tasks/guest", "", 401)
+	request("", "/workspace", "", 401)
 	request("", "/login", login, 503)
 	request("", "/register", login, 503)
 	request("", "/images/generations", generation, 401)
@@ -66,7 +66,7 @@ func TestAccountsAndRouting(t *testing.T) {
 	if len(rejected.Result().Cookies()) != 0 {
 		t.Fatal("studio issued an admin a session")
 	}
-	request(owner, "/models", "", 401)
+	request(owner, "/models", "", 200)
 	request(owner, "/images/generations", generation, 401)
 	request(owner, "/logout", "{}", 200)
 	request(owner, "/admin", "", 200)
@@ -92,17 +92,20 @@ func TestAccountsAndRouting(t *testing.T) {
 	request(member, "/admin/discover", "{}", 401)
 	request(member, "/admin/users", "{}", 401)
 	request(member, "/admin/remove", "{}", 401)
-	request(owner, "/admin/tokens", `{"name":"second","key":"`+extra+`","models":[{"id":"gpt-image-2"},{"id":"other-image"}]}`, 200)
+	request(owner, "/admin/tokens", `{"name":"second","key":"`+extra+`","models":[{"id":"gpt-image-2","profile":{"provider":"test","rules":[{"kind":"generation","tier":"small","ratio":"1:1","size":"1024x1024"}]}},{"id":"other-image","profile":{"provider":"test","rules":[{"kind":"generation","tier":"small","ratio":"1:1","size":"1024x1024"}]}}]}`, 200)
 	request(owner, "/admin", "", 200)
 	list := request(member, "/models", "", 200).Body.String()
-	if strings.Count(list, `"id"`) != 5 || strings.Contains(list, "second") {
+	if guest := request("", "/models", "", 200).Body.String(); guest != list {
+		t.Fatal("guest and member catalogs differ")
+	}
+	if strings.Count(list, `"id"`) != 3 || strings.Contains(list, "second") {
 		t.Fatal("bad catalog")
 	}
 	expected = mockKey
 	request(member, "/images/generations", generation, 200)
 	expected = extra
 	var job imageResponse
-	if err := json.Unmarshal(request(member, "/images/generations", strings.Replace(generation, "gpt-image-2", "other-image", 1), 200).Body.Bytes(), &job); err != nil {
+	if err := json.Unmarshal(request(member, "/images/generations", generationBody(catalog(enabled(t, db))[2], "test"), 200).Body.Bytes(), &job); err != nil {
 		t.Fatal(err)
 	}
 	request(owner, "/tasks/"+job.ID, "", 401)
@@ -110,22 +113,26 @@ func TestAccountsAndRouting(t *testing.T) {
 	request(other.Value, "/tasks/"+job.ID, "", 400)
 	request(member, "/tasks/"+job.ID, "", 200)
 	request(member, "/images/generations", strings.Replace(generation, "gpt-image-2", "unknown", 1), 403)
-	request(owner, "/admin/tokens", `{"id":"default","name":"primary","disabled":true,"models":[{"id":"gpt-image-2"}]}`, 200)
-	request(member, "/images/generations", generation, 200)
-	restored, err := openStore(dir, mockKey)
-	if err != nil || len(restored.Users) != 3 || len(restored.enabled()) != 1 || restored.enabled()[0].Key != extra || restored.setup != "" {
+	request(owner, "/admin/tokens", `{"id":"fixture-channel","name":"primary","disabled":true,"models":[{"id":"gpt-image-2"}]}`, 200)
+	request(member, "/images/generations", generation, 403)
+	request(member, "/images/generations", generationBody(catalog(enabled(t, db))[0], "test"), 200)
+	restored := reopenStore(t, db)
+	tokens := enabled(t, restored)
+	users, err := queryList[string](t.Context(), restored.pool, "SELECT id FROM mira_users ORDER BY position")
+	if err != nil || len(users) != 3 || len(tokens) != 1 || tokens[0].Key != extra || restored.setup != "" {
 		t.Fatal("persistence")
 	}
-	h = newService(config{BaseURL: up.URL}, restored)
-	request(member, "/models", "", 401)
+	h = newServiceWithTransport(config{BaseURL: "https://mock.invalid"}, restored, up)
+	request(member, "/models", "", 200)
+	request(owner, "/admin", "", 200)
 	request("", "/login", login, 200)
 	request("", "/admin/login", `{"name":"owner","password":"short"}`, 200)
-	h = newService(config{BaseURL: up.URL}, db)
-	request(owner, "/admin/remove", `{"id":"`+db.Tokens[1].ID+`"}`, 200)
+	h = newServiceWithTransport(config{BaseURL: "https://mock.invalid"}, db, up)
+	request(owner, "/admin/remove", `{"id":"`+tokens[0].ID+`"}`, 200)
 	request(member, "/images/generations", generation, 503)
-	request(owner, "/admin/users", `{"id":"`+db.Users[1].ID+`","name":"member","disabled":true}`, 200)
-	request(member, "/models", "", 401)
-	request(registered.Value, "/models", "", 401)
+	request(owner, "/admin/users", `{"id":"`+users[1]+`","name":"member","disabled":true}`, 200)
+	request(member, "/images/generations", generation, 401)
+	request(registered.Value, "/images/generations", generation, 401)
 	request("", "/login", login, 401)
 	request(owner, "/admin/logout", "{}", 200)
 	request(owner, "/admin", "", 401)
@@ -133,10 +140,10 @@ func TestAccountsAndRouting(t *testing.T) {
 
 func TestEditPreference(t *testing.T) {
 	tokens := []credential{
-		{Key: "first", tokenInfo: tokenInfo{Models: []model{{ID: "img", Routes: []string{"image-generation"}}}}},
-		{Key: "second", tokenInfo: tokenInfo{Models: []model{{ID: "img", Routes: []string{"image-generation", "image-edit"}}}}},
+		{Key: "first", tokenInfo: tokenInfo{ID: "a", Models: []model{{ID: "img", Profile: &profile{Provider: "test", Rules: fixtureProfile().Rules[:1]}, Routes: []string{"image-generation"}}}}},
+		{Key: "second", tokenInfo: tokenInfo{ID: "b", Models: []model{{ID: "img", Profile: fixtureProfile(), Routes: []string{"image-generation", "image-edit"}}}}},
 	}
-	if selectKey(tokens, "img", false) != "first" || selectKey(tokens, "img", true) != "second" || !catalog(tokens)[0].canEdit() {
+	if selectKey(tokens, "img", false) != "first" || selectKey(tokens, "img", true) != "second" || len(catalog(tokens)[0].Options) != 1 || len(catalog(tokens)[1].Options) != 2 {
 		t.Fatal("route mismatch")
 	}
 }

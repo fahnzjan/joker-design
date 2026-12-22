@@ -1,0 +1,60 @@
+.header-tools {
+  --tool-size: 34px;
+  --tool-gap: 6px;
+
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--tool-gap);
+
+  .header-language {
+    display: flex;
+  }
+
+  .header-tools-divider {
+    width: 1px;
+    height: 18px;
+    margin-inline: 2px;
+    background-color: color-mix(in srgb, var(--el-header-text-color) 15%, transparent);
+  }
+
+  .header-tool {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: var(--tool-size);
+    height: var(--tool-size);
+    padding: 0;
+    font-size: 18px;
+    line-height: 1;
+    color: var(--el-header-text-regular-color);
+    cursor: pointer;
+    background: transparent;
+    border: 0;
+    border-radius: 8px;
+    transition:
+      color 140ms ease,
+      background-color 140ms ease;
+
+    &.header-avatar {
+      border-radius: 50%;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      &:hover {
+        color: var(--el-header-text-color);
+        background-color: color-mix(in srgb, var(--el-header-text-color) 6%, transparent);
+      }
+    }
+
+    &:active {
+      background-color: color-mix(in srgb, var(--el-header-text-color) 10%, transparent);
+    }
+
+    &:focus-visible {
+      outline: 2px solid var(--el-header-text-regular-color);
+      outline-offset: 1px;
+    }
+  }
+}

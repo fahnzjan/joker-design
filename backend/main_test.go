@@ -10,29 +10,22 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 )
 
 const mockKey = "mock-server-only-key"
-const generation = `{"model":"gpt-image-2","prompt":"test","size":"1024x1024","n":1}`
+
+var generation = generationBody(fixtureModel().public("fixture-channel"), "test")
 
 func backend(t *testing.T, fn http.HandlerFunc) http.Handler {
 	t.Helper()
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	up := mockTransport(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+mockKey || r.Header.Get("Cookie") != "" || r.URL.RawQuery != "" {
 			t.Error("unexpected upstream credentials or query")
 		}
 		fn(w, r)
-	}))
-	t.Cleanup(up.Close)
-	db, err := openStore(t.TempDir(), mockKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	db.Users = []account{{user: user{ID: "tester"}}, {user: user{ID: "staff", Admin: true}}}
-	db.sessions["mira_session"] = session{uid: "tester", expires: time.Now().Add(time.Hour)}
-	db.sessions["mira_admin"] = session{staff: true, uid: "staff", expires: time.Now().Add(time.Hour)}
-	return newService(config{BaseURL: up.URL + "/v1", APIKey: mockKey}, db)
+	})
+	db := fixtureStore(t)
+	return newServiceWithTransport(config{BaseURL: "https://mock.invalid/v1"}, db, up)
 }
 
 func call(t *testing.T, h http.Handler, method, path, typ string, body io.Reader, code int) string {
@@ -62,7 +55,7 @@ func TestModels(t *testing.T) {
 		w.Header().Set("X-Debug", mockKey)
 		fmt.Fprintf(w, `{"data":[{"id":"gpt-image-2","supported_endpoint_types":["image-edit","image-generation"],"secret":"%s"}]}`, mockKey)
 	})
-	out := call(t, h, "POST", "/admin/discover", "application/json", strings.NewReader(`{"id":"default"}`), 200)
+	out := call(t, h, "POST", "/admin/discover", "application/json", strings.NewReader(`{"id":"fixture-channel"}`), 200)
 	if !strings.Contains(out, "image-edit") {
 		t.Error("missing model capabilities")
 	}
@@ -113,7 +106,7 @@ func TestEdit(t *testing.T) {
 	})
 	var b bytes.Buffer
 	m := multipart.NewWriter(&b)
-	for k, v := range map[string]string{"prompt": "测试", "model": "gpt-image-2", "size": "1024x1024", "n": "1"} {
+	for k, v := range map[string]string{"prompt": "测试", "model": "gpt-image-2", "option": fixtureModel().public("fixture-channel").Options[1].Code, "n": "1"} {
 		m.WriteField(k, v)
 	}
 	part, _ := m.CreateFormFile("image", "in.png")
@@ -126,7 +119,7 @@ func TestEdit(t *testing.T) {
 
 func TestNoUpstreamOnInvalidInput(t *testing.T) {
 	h := backend(t, func(w http.ResponseWriter, r *http.Request) { t.Error("unexpected request") })
-	call(t, newService(config{}, &store{}), "GET", "/models", "", nil, 401)
+	call(t, newService(config{}, testStore(t, t.TempDir())), "GET", "/models", "", nil, 200)
 	call(t, h, "GET", "/chat/completions", "", nil, 404)
 	call(t, h, "POST", "/images/generations", "application/json", strings.NewReader(strings.Replace(generation, `"n":1`, `"n":10`, 1)), 400)
 	call(t, h, "POST", "/images/generations", "application/json", strings.NewReader(strings.Replace(generation, `"n":1`, `"n":1,"base_url":"http://bad"`, 1)), 400)
@@ -145,4 +138,16 @@ func TestProviderFailures(t *testing.T) {
 		})
 		call(t, h, "POST", "/images/generations", "application/json", strings.NewReader(generation), 502)
 	}
+}
+
+// Exercise the HTTP boundary without binding ports or sending data over a network.
+type mockTransport http.HandlerFunc
+
+func (fn mockTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Body != nil {
+		defer r.Body.Close()
+	}
+	w := httptest.NewRecorder()
+	fn(w, r)
+	return w.Result(), nil
 }

@@ -1,0 +1,117 @@
+<svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="fur-back" x1="10" y1="58" x2="54" y2="8" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#c42b16"/>
+      <stop offset="56%" stop-color="#e94624"/>
+      <stop offset="100%" stop-color="#ff7a3c"/>
+    </linearGradient>
+    <linearGradient id="fur-front" x1="12" y1="56" x2="52" y2="8" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#dc351c"/>
+      <stop offset="40%" stop-color="#ff5834"/>
+      <stop offset="76%" stop-color="#ff9345"/>
+      <stop offset="100%" stop-color="#ffd27a"/>
+    </linearGradient>
+    <linearGradient id="eye-white" x1="32" y1="18" x2="32" y2="41" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="78%" stop-color="#f8f2ef"/>
+      <stop offset="100%" stop-color="#e3d7d1"/>
+    </linearGradient>
+    <linearGradient id="lid" x1="22" y1="35" x2="32" y2="58" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#53617c"/>
+      <stop offset="1" stop-color="#192137"/>
+    </linearGradient>
+    <linearGradient id="alloy" x2="0" y2="1">
+      <stop stop-color="#f8faff"/>
+      <stop offset="1" stop-color="#9aa9c3"/>
+    </linearGradient>
+  </defs>
+
+  <!-- The front-end mascot looking down at the laptop. -->
+  <g transform="translate(32 29) scale(1.14) translate(-32 -32)">
+    <path
+      d="M32 8.2
+         C34.4 8.2 36.0 12.2 37.6 13.4
+         C39.8 11.4 42.8 10.2 44.5 11.6
+         C45.9 12.8 45.2 16.0 46.4 17.6
+         C49.2 16.8 52.2 17.6 52.8 19.8
+         C53.4 21.8 50.8 24.4 51.6 26.4
+         C54.6 27.6 56.6 29.8 56.2 32.2
+         C55.8 34.4 52.6 35.6 52.8 37.8
+         C55.2 40.0 55.8 43.0 54.0 45.0
+         C52.4 46.8 49.0 46.2 47.6 48.0
+         C48.4 50.8 47.0 53.6 44.2 54.4
+         C41.8 55.1 39.4 53.0 37.0 53.2
+         C35.2 54.8 33.6 55.6 32.0 55.6
+         C30.4 55.6 28.8 54.8 27.0 53.2
+         C24.6 53.0 22.2 55.1 19.8 54.4
+         C17.0 53.6 15.6 50.8 16.4 48.0
+         C15.0 46.2 11.6 46.8 10.0 45.0
+         C8.2 43.0 8.8 40.0 11.2 37.8
+         C11.4 35.6 8.2 34.4 7.8 32.2
+         C7.4 29.8 9.4 27.6 12.4 26.4
+         C13.2 24.4 10.6 21.8 11.2 19.8
+         C11.8 17.6 14.8 16.8 17.6 17.6
+         C18.8 16.0 18.1 12.8 19.5 11.6
+         C21.2 10.2 24.2 11.4 26.4 13.4
+         C28.0 12.2 29.6 8.2 32 8.2Z"
+      fill="url(#fur-back)"
+      stroke="#2a0e09"
+      stroke-opacity="0.4"
+      stroke-width="1.2"
+      stroke-linejoin="round"
+      paint-order="stroke"
+    />
+
+    <path
+      d="M32 11.4
+         C34.2 11.4 35.6 14.8 37.4 15.8
+         C39.6 14.2 42.2 14.0 43.4 15.4
+         C44.5 16.7 43.8 19.6 45.2 21.2
+         C47.8 20.8 50.2 22.0 50.4 24.0
+         C50.6 26.0 48.4 28.0 49.2 30.0
+         C51.8 31.4 53.2 33.6 52.6 35.8
+         C52.0 37.8 49.2 38.6 49.2 40.8
+         C51.0 43.0 50.8 45.8 48.8 47.2
+         C47.0 48.5 44.0 47.6 42.4 49.0
+         C41.8 51.4 39.6 52.6 37.2 52.2
+         C35.4 51.9 33.8 52.8 32.0 52.8
+         C30.2 52.8 28.6 51.9 26.8 52.2
+         C24.4 52.6 22.2 51.4 21.6 49.0
+         C20.0 47.6 17.0 48.5 15.2 47.2
+         C13.2 45.8 13.0 43.0 14.8 40.8
+         C14.8 38.6 12.0 37.8 11.4 35.8
+         C10.8 33.6 12.2 31.4 14.8 30.0
+         C15.6 28.0 13.4 26.0 13.6 24.0
+         C13.8 22.0 16.2 20.8 18.8 21.2
+         C20.2 19.6 19.5 16.7 20.6 15.4
+         C21.8 14.0 24.4 14.2 26.6 15.8
+         C28.4 14.8 29.8 11.4 32 11.4Z"
+      fill="url(#fur-front)"
+    />
+
+    <g transform="translate(0 -2.5)">
+      <circle cx="24.2" cy="31.2" r="8.5" fill="#b82714" opacity=".36"/>
+      <circle cx="39.4" cy="28.8" r="7.9" fill="#b82714" opacity=".3"/>
+      <circle cx="24.2" cy="30.6" r="8" fill="url(#eye-white)"/>
+      <circle cx="39.4" cy="28.3" r="7.5" fill="url(#eye-white)"/>
+      <circle cx="26.6" cy="32.5" r="3.95" fill="#181214"/>
+      <circle cx="37.3" cy="30.6" r="3.8" fill="#181214"/>
+      <circle cx="25.4" cy="31" r="1.35" fill="white"/>
+      <circle cx="36.1" cy="29.1" r="1.25" fill="white"/>
+    </g>
+    <path d="M24 37.2Q32 36.9 40 34.7C39 44.3 26 45.5 24 37.2Z" fill="#34121a"/>
+    <path d="M26.2 37.1L30.3 36.6L28.8 39.9Z M34.4 35.9L38.1 35.2L37 38.3Z" fill="#fffaf7"/>
+    <ellipse cx="15.4" cy="36.5" rx="3.2" ry="1.7" fill="#ea3827"/>
+    <ellipse cx="48.3" cy="34" rx="3.2" ry="1.7" fill="#ff5330"/>
+  </g>
+
+  <!-- Tapered lid, sparkle badge and silver base. -->
+  <path d="M11 40.7H53Q57 40.7 56.4 44.7L54 57.5H10L7.6 44.7Q7 40.7 11 40.7Z"
+        fill="url(#lid)" stroke="#202339" stroke-width="4" stroke-linejoin="round" paint-order="stroke"/>
+  <path d="M10 57.5L7.6 44.7Q7 40.7 11 40.7H53Q57 40.7 56.4 44.7L54 57.5"
+        stroke="url(#alloy)" stroke-width="1.8"/>
+  <path transform="translate(3.2 7.2) scale(.9)" d="M32 39.6C33.2 44 34.2 45 38.5 46.2C34.2 47.4 33.2 48.4 32 52.8C30.8 48.4 29.8 47.4 25.5 46.2C29.8 45 30.8 44 32 39.6Z" fill="#fff4d8"/>
+  <path d="M4 56H60Q62 56 61.5 57.9Q60.5 62 55 62H9Q3.5 62 2.5 57.9Q2 56 4 56Z"
+        fill="url(#alloy)" stroke="#252a40" stroke-width="1.5"/>
+  <path d="M25 56H39L37.6 58H26.4Z" fill="#657087"/>
+</svg>

@@ -1,23 +1,29 @@
 .board-main {
-  margin-left: 0;
   height: 100dvh;
   min-height: 550px;
   display: flex;
   flex-direction: column;
 }
-.board-main header {
+.board-main .topbar {
   height: 62px;
-  padding: 0 22px 0 calc(var(--rail) + 22px);
+  padding: 0 22px;
   border-bottom: 1px solid #ffffff10;
   flex-shrink: 0;
   background: #151516;
 }
-.board-main header h2 {
-  margin-right: auto;
-  font-size: 18px;
+.board-main .topbar-inner {
+  max-width: none;
+  padding-inline: 0;
+}
+.board-main .topnav-canvas {
+  gap: 18px;
+}
+.board-main .topbar .brand .brand-mark {
+  width: 32px;
+  height: 32px;
 }
 .workspace {
-  padding-left: var(--rail);
+  --dock-space: 0px;
   position: relative;
   display: flex;
   flex-direction: column;
@@ -28,11 +34,9 @@
 }
 .boardbar,
 .node-actions,
-.back-node,
 .zoom-bar,
 .node-list,
-.link-note,
-.job {
+.link-note {
   border: 1px solid #ffffff16;
   background: #222224;
   box-shadow: 0 6px 22px #0004;
@@ -45,7 +49,7 @@
 }
 .boardbar {
   position: absolute;
-  left: calc(var(--rail) + 14px);
+  left: 14px;
   bottom: 10px;
 }
 .node-actions :is(button, a),
@@ -74,22 +78,23 @@
   position: relative;
   flex: 1;
   min-height: 0;
+  margin-bottom: var(--dock-space);
+  overflow: clip;
 }
 /* Extend the interactive grid behind the floating navigation. Keep the
    original stage origin for node placement, zoom and editor positioning. */
 .stage::before {
   content: "";
   position: absolute;
-  inset: 0 0 0 calc(-1 * var(--rail));
-  padding-left: var(--rail);
-  background-origin: content-box;
+  inset: 0;
   background-position: inherit;
   background-size: inherit;
   background-image: radial-gradient(circle, #ffffff1c 0.75px, transparent 1px);
 }
 .stage {
   position: absolute;
-  inset: 0;
+  /* Move the full-size world and grid together, independently of saved coordinates. */
+  inset: calc(var(--dock-space) / -2) 0;
   user-select: none;
   touch-action: none;
   outline: none;
@@ -143,6 +148,9 @@
   white-space: nowrap;
   justify-content: space-between;
 }
+.node-title.video-title {
+  margin-bottom: 6px;
+}
 .node-title strong {
   font-weight: 500;
 }
@@ -156,35 +164,25 @@
   height: 100%;
   position: relative;
   overflow: hidden;
-  border-radius: 9px;
+  border-radius: var(--node-radius);
   display: grid;
   place-items: center;
   background: #222224;
   color: #919197;
-  box-shadow: 0 0 0 1px #ffffff24;
+  --node-outline: #ffffff24;
 }
 .node.chosen .node-body,
 .linking .node:hover .node-body {
-  box-shadow:
-    0 0 0 1px #fffd,
-    0 6px 18px #0003;
+  --node-outline: #fffd;
+  box-shadow: 0 6px 18px #0003;
 }
-.empty-node {
-  display: grid;
-  justify-items: center;
-  gap: 10px;
-  text-align: center;
-  font-size: 11px;
-  padding: 14px;
-  max-width: 100%;
-  min-width: 0;
-}
-.empty-node span {
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  overflow-wrap: anywhere;
+.node-body::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  border: 1px solid var(--node-outline);
+  pointer-events: none;
 }
 .node-badge {
   position: absolute;
@@ -199,6 +197,10 @@
 .node-body img {
   object-fit: contain;
   pointer-events: none;
+}
+.node-body img.node-detail {
+  object-fit: fill;
+  max-width: none;
 }
 .pending-image {
   opacity: 0.37;
@@ -304,6 +306,11 @@
   width: 30px;
   height: 28px;
 }
+.zoom-bar .pixel-zoom {
+  width: 42px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
 .zoom-bar span {
   text-align: center;
   min-width: 42px;
@@ -367,6 +374,7 @@
 .node-actions,
 .node-editor {
   position: absolute;
+  margin-top: calc(var(--dock-space) / -2);
   transform: translateX(-50%);
   background: #212122;
   border: 1px solid #ffffff1f;
@@ -382,21 +390,9 @@
   height: 30px;
   padding: 0 10px;
 }
-.node-actions a {
+.node-actions > a {
   border-left: 1px solid #ffffff1f;
   border-radius: 0 8px 8px 0;
-}
-.back-node {
-  position: absolute;
-  top: 12px;
-  left: 50%;
-  transform: translateX(-50%);
-  font-size: 13px;
-  padding: 8px 14px;
-  gap: 7px;
-}
-.back-node:active {
-  transform: translateX(-50%);
 }
 .node-editor {
   width: min(666px, calc(100% - 24px));
@@ -432,6 +428,12 @@
 }
 .editing-title span:last-of-type {
   margin-left: auto;
+}
+.editing-title .video-prompt-model {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .editing-title button {
   color: #ddd;
@@ -495,9 +497,29 @@
   height: 36px;
 }
 .node-editor .picker {
+  height: 36px;
   border: 0;
   background: none;
   padding: 0 8px;
+}
+.node-editor .model .picker {
+  max-width: min(230px, 100%);
+}
+@media (max-width: 519px) {
+  .node-editor .toolbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+  }
+  .node-editor .model {
+    grid-column: 1 / -1;
+  }
+  .node-editor .model .picker {
+    max-width: 100%;
+  }
+  .node-editor .combination .menu.model-list {
+    left: 0;
+    transform: none;
+  }
 }
 .node-editor .picker:hover,
 .node-editor .picker[aria-expanded="true"] {
@@ -512,22 +534,6 @@
 .node-editor .quick .option:has(.menu) {
   z-index: 2;
 }
-.job {
-  position: fixed;
-  top: 9px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 11;
-  gap: 10px;
-  padding: 9px 14px;
-  white-space: nowrap;
-  font-size: 13px;
-}
-.job button {
-  color: #ff9479;
-  padding: 3px 7px;
-}
-
 @media (max-width: 840px) {
   .boardbar button {
     padding: 8px;
@@ -541,14 +547,10 @@
     height: calc(100dvh - 61px - env(safe-area-inset-bottom));
     min-height: 580px;
   }
-  .board-main header {
-    height: 50px;
-    padding: 0 14px;
+  .board-main .topbar {
+    height: 54px;
+    padding: 0 12px;
   }
-  .board-main header h2 {
-    font-size: 16px;
-  }
-  .board-main .mobile-brand,
   .boardbar button span,
   .editing-title span:last-of-type:not([role="alert"]) {
     display: none;
@@ -610,10 +612,6 @@
   }
   .node-editor .menu {
     max-height: 31dvh;
-  }
-  .job {
-    font-size: 12px;
-    top: 4px;
   }
 }
 @media (max-width: 380px) {
@@ -707,5 +705,30 @@
   .node-editor .prompt-body:has(.upload img) .dice {
     grid-column: 2;
     grid-row: 1;
+  }
+}
+
+/* Keep the same viewport height while the video dock opens and closes. */
+@media (max-width: 679px) {
+  .board-main:has(.clip-panel) {
+    min-height: 460px;
+    height: calc(100dvh - 62px - env(safe-area-inset-bottom));
+  }
+  .workspace:has(.clip-panel:not([hidden]) > .video-dock:not(:empty)) .clip-panel {
+    max-height: clamp(192px, 100% - 228px, 58%);
+  }
+}
+@media (max-width: 380px) {
+  .workspace:has(.clip-panel, .pixel-zoom) .boardbar {
+    left: 5px;
+    gap: 1px;
+  }
+  .workspace:has(.clip-panel, .pixel-zoom) .boardbar button {
+    padding: 5px;
+    gap: 3px;
+  }
+  .workspace:has(.clip-panel, .pixel-zoom) .zoom-bar {
+    right: 5px;
+    gap: 1px;
   }
 }

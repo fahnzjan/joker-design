@@ -1,7 +1,7 @@
 "use client";
 
 import Image from "next/image";
-import { Expand, Pause, Play } from "lucide-react";
+import { Pause, Play } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { cover } from "./gallery";
 import { drawCloak, createHorizon } from "./cloak";
@@ -144,7 +144,7 @@ function createScene(ctx: CanvasRenderingContext2D) {
   };
 }
 
-export function Wallpaper({ open }: { open: () => void }) {
+export function Wallpaper() {
   const canvas = useRef<HTMLCanvasElement>(null);
   const [paused, setPaused] = useState(true);
   const elapsed = useRef(0);
@@ -220,14 +220,6 @@ export function Wallpaper({ open }: { open: () => void }) {
           }}
         >
           {paused ? <Play size={15} /> : <Pause size={15} />}
-        </button>
-        <button
-          className="view-cover"
-          title="查看背景作品"
-          aria-label="查看背景作品"
-          onClick={open}
-        >
-          <Expand size={16} />
         </button>
       </div>
     </>

@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import Image from "next/image";
 import {
+  Send,
   Check,
   Box,
   Settings,
@@ -18,9 +19,8 @@ import {
   Palette,
 } from "lucide-react";
 import { artworks, styles } from "./gallery";
-import type { Model } from "./models";
+import { choice, framesFor, qualities, optionLabel, type Model } from "./models";
 import { readImage } from "./studio";
-import { imageSize } from "./image-response";
 
 import type { Draft } from "./workflow";
 
@@ -32,10 +32,14 @@ type Props = {
   cancel: () => void;
   busy: boolean;
   blocked: boolean;
+  loggedIn: boolean;
   models: Model[];
+  editMode: boolean;
   loadingModels: boolean;
   configure: () => void;
   notify: (text: string) => void;
+  mode: "create" | "generate" | "node";
+  footer?: ReactNode;
 };
 
 export function Composer({
@@ -46,13 +50,38 @@ export function Composer({
   cancel,
   busy,
   blocked,
+  loggedIn,
   notify,
   models,
+  editMode,
   loadingModels,
   configure,
+  mode,
+  footer,
 }: Props) {
   const connected = models.length > 0;
-  const selectedModel = models.find((item) => item.id === draft.model);
+  const creating = mode === "create";
+  const actionLabel = mode === "node" ? "生成图片" : "开始生成";
+  const selectedModel = models.find((item) => item.variant === draft.variant);
+  const selectedOption = selectedModel?.options.find((o) => o.code === draft.option);
+  const modeName = editMode ? "图生图" : "文生图";
+  const frames = selectedModel && selectedOption ? framesFor(selectedModel, selectedOption) : [];
+  const activeFrame = frames.find((f) => f.ratio === draft.ratio);
+  const quality = selectedOption ? optionLabel(selectedOption) : "请选择质量";
+  const framing = draft.ratio || "自动";
+  const summary = [
+    quality,
+    framing,
+    activeFrame?.pixels,
+    activeFrame?.custom && "自定义尺寸，需上游支持",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const compactLabel =
+    selectedOption && !activeFrame
+      ? "请确认画幅"
+      : quality + " · " + framing + (activeFrame?.custom ? " 自定义" : "");
+  const [readingImage, setReadingImage] = useState(false);
   const [menu, setMenu] = useState("");
   const root = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -74,8 +103,7 @@ export function Composer({
   }, [menu]);
   const pending = useRef<"expand" | "zoom" | null>(null);
   const picker = useRef<HTMLInputElement>(null);
-  const { reference, prompt, model, ratio, count, resolution } = draft;
-  const [w, h] = ratio.split(":").map(Number);
+  const { reference, prompt, count } = draft;
 
   function toggle(name: string) {
     setMenu(menu === name ? "" : name);
@@ -85,13 +113,14 @@ export function Composer({
     setMenu("");
   }
   async function upload(file?: File, action?: "expand" | "zoom" | null) {
-    if (!file) return;
+    if (!file || readingImage) return;
     if (
       !["image/png", "image/jpeg", "image/webp"].includes(file.type) ||
       file.size > 10 * 1024 * 1024
     ) {
       return notify("请选择 10 MB 以内的 JPG、PNG 或 WebP 图片");
     }
+    setReadingImage(true);
     try {
       const src = await readImage(file);
       const img = new window.Image();
@@ -101,6 +130,8 @@ export function Composer({
       if (action) assist(action, true);
     } catch {
       notify("图片无法读取，请更换文件");
+    } finally {
+      setReadingImage(false);
     }
   }
 
@@ -134,12 +165,9 @@ export function Composer({
       : "高清放大参考图，保留原有构图和色彩，增强细节与纹理，消除噪点。";
     choose({
       prompt: prompt.startsWith(instruction) ? prompt : instruction + prompt,
-      ...(expand ? { ratio: "16:9" } : { resolution: "2K" }),
     });
 
-    notify(
-      expand ? "已设为宽幅扩图，请确认参考图和比例" : "已设为 2K 高清重绘，请确认参考图和比例",
-    );
+    notify(expand ? "已添加扩图提示词，请确认可用画幅" : "已添加高清重绘提示词，请确认可用分辨率");
   }
 
   return (
@@ -164,36 +192,38 @@ export function Composer({
               e.target.value = "";
             }}
           />
-          <div className="upload-wrap">
-            <button
-              className="upload"
-              aria-label="上传参考图"
-              title="选择或拖入参考图"
-              onClick={() => {
-                setMenu("");
-                pending.current = null;
-                picker.current?.click();
-              }}
-            >
-              {reference ? (
-                <Image unoptimized fill src={reference} alt="参考图" />
-              ) : (
-                <>
-                  <ImagePlus size={22} />
-                  参考图
-                </>
-              )}
-            </button>
-            {reference && (
+          {(mode === "node" || reference) && (
+            <div className="upload-wrap">
               <button
-                className="remove"
-                aria-label="移除参考图"
-                onClick={() => change({ reference: "" })}
+                className="upload"
+                aria-label={reference ? "替换参考图" : "上传参考图"}
+                title="选择或拖入参考图"
+                onClick={() => {
+                  setMenu("");
+                  pending.current = null;
+                  picker.current?.click();
+                }}
               >
-                <X size={13} />
+                {reference ? (
+                  <Image unoptimized fill src={reference} alt="参考图" />
+                ) : (
+                  <>
+                    <ImagePlus size={22} />
+                    参考图
+                  </>
+                )}
               </button>
-            )}
-          </div>
+              {reference && (
+                <button
+                  className="remove"
+                  aria-label="移除参考图"
+                  onClick={() => change({ reference: "" })}
+                >
+                  <X size={13} />
+                </button>
+              )}
+            </div>
+          )}
           <textarea
             spellCheck={false}
             ref={input}
@@ -210,35 +240,47 @@ export function Composer({
             onKeyDown={(e) => {
               if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !e.nativeEvent.isComposing) {
                 e.preventDefault();
-                if (!busy && !blocked && !e.repeat) run();
+                if (!busy && !blocked && !readingImage && !e.repeat) run();
               }
             }}
             onChange={(e) => change({ prompt: e.target.value })}
-            placeholder="描述你想创作的画面，或上传参考图…"
+            placeholder={
+              creating
+                ? "写下你的想法…"
+                : mode === "node"
+                  ? "描述你想创作的画面，或上传参考图…"
+                  : reference
+                    ? "描述你希望如何修改这张图片…"
+                    : "描述画面，或粘贴参考图…"
+            }
           />
-          <button
-            className="dice"
-            aria-label="随机灵感"
-            title="随机灵感"
-            onClick={() => {
-              const pool = artworks.filter((art) => art.prompt !== prompt);
-              choose({ prompt: pool[Math.floor(Math.random() * pool.length)].prompt });
-            }}
-          >
-            <Dice5 size={20} />
-          </button>
+          {mode === "node" && (
+            <button
+              className="dice"
+              aria-label="随机灵感"
+              title="随机灵感"
+              onClick={() => {
+                const pool = artworks.filter((art) => art.prompt !== prompt);
+                choose({ prompt: pool[Math.floor(Math.random() * pool.length)].prompt });
+              }}
+            >
+              <Dice5 size={20} />
+            </button>
+          )}
         </div>
         <div className="toolbar">
-          <div className="option model">
+          <div className="option model" inert={creating}>
             <button
               className="picker"
               onClick={() => (connected ? toggle("model") : configure())}
-              title={selectedModel?.id ?? "模型设置"}
+              title={selectedModel?.label ?? "模型设置"}
               aria-expanded={menu === "model"}
             >
               <Box size={16} />
               <span>
-                {loadingModels ? "正在获取模型…" : (selectedModel?.label ?? "本地预览 · 模型设置")}
+                {loadingModels
+                  ? "正在获取模型…"
+                  : (selectedModel?.label ?? (connected ? "请重新选择模型" : modeName + "未开放"))}
               </span>
               <ChevronDown size={14} />
             </button>
@@ -253,48 +295,85 @@ export function Composer({
                   <Settings size={15} />
                   模型设置
                 </button>
-                {models.map((item, index) => (
-                  <div key={item.id}>
-                    {!item.image && (index === 0 || models[index - 1].image) && (
-                      <small>以下模型未确认支持生图</small>
-                    )}
-                    <button onClick={() => choose({ model: item.id })} title={item.id}>
-                      <span>
-                        {item.label}
-                        {item.label !== item.id && <small>{item.id}</small>}
-                      </span>
-                      {model === item.id && <Check size={15} />}
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-          <div className="option">
-            <button
-              className="picker"
-              onClick={() => toggle("ratio")}
-              aria-expanded={menu === "ratio"}
-              aria-label={"画幅比例 " + ratio}
-            >
-              <i
-                className="ratio"
-                style={{ width: (16 * w) / Math.max(w, h), height: (16 * h) / Math.max(w, h) }}
-              />
-              {ratio} <ChevronDown size={14} />
-            </button>
-            {menu === "ratio" && (
-              <div className="menu">
-                {["1:1", "4:3", "3:4", "16:9", "9:16", "3:2", "2:3"].map((name) => (
-                  <button key={name} onClick={() => choose({ ratio: name })}>
-                    {name}
-                    {name === ratio && <Check size={15} />}
+                <small>{modeName}模型</small>
+                {models.map((item) => (
+                  <button
+                    key={item.variant}
+                    onClick={() =>
+                      choose(
+                        choice(
+                          item,
+                          item.options.find((o) => o.tier === draft.resolution) ?? item.options[0],
+                          draft.ratio,
+                        ),
+                      )
+                    }
+                  >
+                    <span>{item.label}</span>
+                    {selectedModel === item && <Check size={15} />}
                   </button>
                 ))}
               </div>
             )}
           </div>
-          <div className="option">
+          <div className="option combination" inert={creating}>
+            <button
+              className="picker"
+              onClick={() =>
+                selectedModel ? toggle("combination") : connected ? toggle("model") : configure()
+              }
+              title={summary}
+              aria-label={modeName + "质量与画幅 " + summary}
+              aria-expanded={menu === "combination"}
+            >
+              <SlidersHorizontal size={16} />
+              <span>{loadingModels ? "加载中…" : compactLabel}</span>
+              <ChevronDown size={14} />
+            </button>
+            {menu === "combination" && selectedModel && (
+              <div className="menu model-list">
+                <small>{modeName} · 生图质量</small>
+                <div className="image-choices" role="group" aria-label="生图质量">
+                  {qualities(selectedModel).map((option) => (
+                    <button
+                      key={option.code}
+                      aria-pressed={
+                        !!selectedOption &&
+                        framesFor(selectedModel, option).some(
+                          (f) => f.option.code === selectedOption.code,
+                        )
+                      }
+                      onClick={() => change(choice(selectedModel, option, draft.ratio))}
+                    >
+                      {optionLabel(option)}
+                    </button>
+                  ))}
+                </div>
+                <small>画幅{activeFrame?.pixels ? " · " + activeFrame.pixels : ""}</small>
+                <div className="image-choices" role="group" aria-label="画幅">
+                  {frames.map((frame) => (
+                    <button
+                      key={frame.ratio}
+                      aria-pressed={activeFrame === frame}
+                      onClick={() => choose(choice(selectedModel, frame.option, frame.ratio))}
+                    >
+                      {frame.ratio || "上游默认"}
+                    </button>
+                  ))}
+                </div>
+                {!activeFrame && (
+                  <small role="alert">当前档位无法传递 {framing}，请重新选择。</small>
+                )}
+                {frames.some((f) => f.custom) && (
+                  <small>非方图按长边上限计算自定义尺寸，实际可用范围需上游确认。</small>
+                )}
+                {frames.length === 1 && !frames[0].ratio && (
+                  <small>当前接口没有已确认的画幅参数。</small>
+                )}
+              </div>
+            )}
+          </div>
+          <div className="option" inert={creating}>
             <button
               className="picker"
               onClick={() => toggle("count")}
@@ -314,49 +393,30 @@ export function Composer({
               </div>
             )}
           </div>
-          <div className="option">
-            <button
-              className="picker settings"
-              title={"分辨率 " + imageSize(ratio, resolution)}
-              aria-label={"分辨率 " + resolution}
-              onClick={() => toggle("settings")}
-              aria-expanded={menu === "settings"}
-            >
-              <SlidersHorizontal size={17} />
-              {resolution !== "1K" && <span>{resolution}</span>}
-            </button>
-            {menu === "settings" && (
-              <div className="menu">
-                <small>分辨率</small>
-                {["1K", "2K", "4K"].map((name) => (
-                  <button key={name} onClick={() => choose({ resolution: name })}>
-                    {name} · {imageSize(ratio, name)}
-                    {resolution === name && <Check size={15} />}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
           <button
             className="primary generate"
-            disabled={blocked || loadingModels}
+            disabled={
+              blocked ||
+              (!busy &&
+                (readingImage || (!creating && loggedIn && (loadingModels || !selectedOption))))
+            }
             aria-label={
               busy
                 ? "取消生成"
-                : loadingModels
+                : !creating && loggedIn && loadingModels
                   ? "正在获取模型"
-                  : connected
-                    ? "生成图片"
-                    : "预览构图"
+                  : actionLabel
             }
-            title={connected ? "通过图片接口生成图片" : "本地构图预览，选择在线模型后可生成新图"}
+            title={
+              creating ? "用当前内容新建画板" : loggedIn ? "通过图片接口生成图片" : "登录后生成图片"
+            }
             onClick={() => {
               setMenu("");
               if (busy) cancel();
               else run();
             }}
           >
-            {loadingModels ? (
+            {(!busy && readingImage) || (!creating && loggedIn && loadingModels) ? (
               <LoaderCircle className="spin" size={18} />
             ) : busy ? (
               <>
@@ -365,59 +425,54 @@ export function Composer({
               </>
             ) : (
               <>
-                <Sparkles size={19} fill="currentColor" />
-                {connected ? (
-                  <>
-                    生成<span>图片</span>
-                  </>
-                ) : (
-                  <>
-                    预览<span>构图</span>
-                  </>
-                )}
+                {mode === "node" ? <Sparkles size={19} fill="currentColor" /> : <Send size={18} />}
+                {actionLabel}
               </>
             )}
           </button>
         </div>
       </div>
-      <div className="quick">
-        <div className="option">
-          <button onClick={() => toggle("styles")} aria-expanded={menu === "styles"}>
-            <Palette size={17} />
-            风格库
+      {mode === "node" && (
+        <div className="quick">
+          <div className="option">
+            <button onClick={() => toggle("styles")} aria-expanded={menu === "styles"}>
+              <Palette size={17} />
+              风格库
+            </button>
+            {menu === "styles" && (
+              <div className="menu style-menu">
+                {styles.map(([name, id]) => (
+                  <button
+                    key={id}
+                    onClick={() => {
+                      choose({
+                        prompt: prompt.replace(/（风格：.+?）$/, "") + "（风格：" + name + "）",
+                      });
+                      input.current?.focus();
+                    }}
+                  >
+                    <Image width={80} height={70} src={"/art/" + id + ".webp"} alt="" unoptimized />
+                    {name}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+          <button onClick={() => assist("improve")}>
+            <WandSparkles size={16} />
+            提示词优化
           </button>
-          {menu === "styles" && (
-            <div className="menu style-menu">
-              {styles.map(([name, id]) => (
-                <button
-                  key={id}
-                  onClick={() => {
-                    choose({
-                      prompt: prompt.replace(/（风格：.+?）$/, "") + "（风格：" + name + "）",
-                    });
-                    input.current?.focus();
-                  }}
-                >
-                  <Image width={80} height={70} src={"/art/" + id + ".webp"} alt="" unoptimized />
-                  {name}
-                </button>
-              ))}
-            </div>
-          )}
+          <button onClick={() => assist("expand")}>
+            <Maximize size={16} />
+            智能扩图
+          </button>
+          <button onClick={() => assist("zoom")}>
+            <ZoomIn size={17} />
+            高清放大
+          </button>
         </div>
-        <button onClick={() => assist("improve")}>
-          <WandSparkles size={16} />
-          提示词优化
-        </button>
-        <button onClick={() => assist("expand")}>
-          <Maximize size={16} />
-          智能扩图
-        </button>
-        <button onClick={() => assist("zoom")}>
-          <ZoomIn size={17} />
-          高清放大
-        </button>
-      </div>
+      )}
+      {footer}
     </div>
   );
 }

@@ -8,37 +8,6 @@ type ImageResponse = {
   message?: string;
 };
 
-// Landscape dimensions. Portrait presets swap the axes.
-const sizes: Record<string, [number, number][]> = {
-  "1:1": [
-    [1024, 1024],
-    [2048, 2048],
-    [2880, 2880],
-  ],
-  "4:3": [
-    [1152, 864],
-    [2048, 1536],
-    [3264, 2448],
-  ],
-  "3:2": [
-    [1536, 1024],
-    [2016, 1344],
-    [3456, 2304],
-  ],
-  "16:9": [
-    [1280, 720],
-    [2048, 1152],
-    [3840, 2160],
-  ],
-};
-
-export function imageSize(ratio: string, resolution: string): string {
-  const [w, h] = ratio.split(":").map(Number);
-  const options = sizes[w < h ? h + ":" + w : ratio];
-  const [width, height] = options[resolution === "4K" ? 2 : resolution === "2K" ? 1 : 0];
-  return w < h ? height + "x" + width : width + "x" + height;
-}
-
 export async function imageResult(response: Response): Promise<ImageResponse> {
   if (response.status === 401 && typeof window !== "undefined")
     window.dispatchEvent(new Event("mira-session"));

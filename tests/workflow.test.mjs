@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   appendResult,
+  arrangeNodes,
   connect,
   current,
   frame,
+  generationDraft,
   initial,
   insertNode,
   newBoard,
@@ -23,6 +25,25 @@ const images = new Map([
   ["v1", { src: "one" }],
   ["v2", { src: "two" }],
 ]);
+
+test("presets only change the submitted prompt and preserve the reference and editor", () => {
+  const preset = {
+    id: "test",
+    name: "油画风",
+    prompt: "oil painting",
+    description: "保留画面构图",
+    mode: "replace",
+  };
+  const empty = Object.freeze({ ...initial, reference: "pasted image" });
+  const typed = Object.freeze({ ...empty, prompt: "海边" });
+  const append = { ...preset, mode: "append" };
+
+  assert.deepEqual(generationDraft(empty, preset), { ...empty, prompt: "oil painting" });
+  assert.deepEqual(generationDraft(empty, append), { ...empty, prompt: "oil painting" });
+  assert.deepEqual(generationDraft(typed, preset), { ...typed, prompt: "oil painting" });
+  assert.deepEqual(generationDraft(typed, append), { ...typed, prompt: "海边，oil painting" });
+  assert.equal(generationDraft(typed).prompt, "海边");
+});
 
 test("a linked draft follows selected results until the user replaces its reference", () => {
   let board = newBoard({ ...initial, reference: "uploaded" });
@@ -79,13 +100,67 @@ test("deleting works keeps the selected version if possible, then falls back saf
   assert.equal(current(board).source, 1);
 });
 
-test("deleting a parent detaches its children and deleting the last creates a unique blank node", () => {
+test("deleting the last node keeps the board empty until the next explicit insert", () => {
   const board = removeNode(insertNode(newBoard(), initial, 1), 1);
   assert.equal(current(board).source, undefined);
   const empty = removeNode(board, 2);
-  assert.equal(empty.nodes.length, 1);
-  assert.equal(current(empty).id, 3);
-  assert.equal(empty.next, 4);
+  assert.deepEqual(empty, { nodes: [], active: 0, next: 3 });
+  assert.equal(current(empty), undefined);
+  assert.deepEqual(resolvedDraft(empty, images), initial);
+  assert.deepEqual(frame(empty.nodes, 800, 600), { x: 0, y: 0, zoom: 1 });
+  const next = insertNode(empty, initial, undefined, "v1");
+  assert.equal(current(next).id, 3);
+  assert.equal(nodeName(current(next)), "图片 01");
+  assert.deepEqual(current(next).results, ["v1"]);
+  assert.equal(next.next, 4);
+});
+
+test("arranging preserves node content, groups branches and fits a mixed board", () => {
+  let board = newBoard();
+  for (const source of [1, 1, 2, 2, undefined]) board = insertNode(board, initial, source, "v1");
+  board = insertNode(board, { ...initial, video: { id: "test" } });
+  board.nodes.forEach((node) => {
+    node.x = 30;
+    node.y = -20;
+  });
+  for (const [width, height] of [
+    [1350, 780],
+    [360, 670],
+  ]) {
+    const result = arrangeNodes(board, width, height);
+    assert.deepEqual(
+      result.nodes.map((n) => ({ ...n, x: 30, y: -20 })),
+      board.nodes,
+    );
+    assert.equal(result.active, board.active);
+    assert.equal(arrangeNodes(result, width, height), result);
+    const view = frame(result.nodes, width, height);
+    for (const node of result.nodes) {
+      if (node.source) assert.ok(node.x > result.nodes.find((n) => n.id === node.source).x);
+      for (const other of result.nodes) {
+        if (node !== other)
+          assert.ok(
+            Math.abs(node.x - other.x) > nodeWidth || Math.abs(node.y - other.y) > nodeHeight,
+          );
+      }
+      assert.ok(
+        view.x + node.x * view.zoom >= 0 && view.x + (node.x + nodeWidth) * view.zoom <= width,
+      );
+      assert.ok(
+        view.y + node.y * view.zoom >= 0 && view.y + (node.y + nodeHeight) * view.zoom <= height,
+      );
+    }
+  }
+});
+
+test("arranging handles empty boards and wraps independent nodes on narrow screens", () => {
+  const empty = removeNode(newBoard(), 1);
+  assert.equal(arrangeNodes(empty, 1200, 800), empty);
+  const board = insertNode(insertNode(newBoard(), initial), initial);
+  const desktop = arrangeNodes(board, 1440, 800);
+  const mobile = arrangeNodes(board, 360, 800);
+  assert.equal(new Set(desktop.nodes.map((n) => n.y)).size, 1);
+  assert.equal(new Set(mobile.nodes.map((n) => n.x)).size, 1);
 });
 
 test("fit includes the entire graph, including negative positions, on narrow viewports", () => {
@@ -117,7 +192,9 @@ test("reuses free display numbers without reusing task IDs or renaming surviving
   const legacy = { ...newBoard(), next: 3 };
   delete legacy.nodes[0].number;
   assert.deepEqual(insertNode(legacy, initial).nodes.map(nodeName), ["图片 01", "图片 02"]);
-  assert.equal(nodeName(current(removeNode(legacy, 1))), "图片 01");
+  const cleared = removeNode(legacy, 1);
+  assert.equal(cleared.nodes.length, 0);
+  assert.equal(nodeName(current(insertNode(cleared, initial))), "图片 01");
 });
 
 test("node bounds preserve center and image proportions when changing versions", () => {
@@ -128,6 +205,40 @@ test("node bounds preserve center and image proportions when changing versions",
     assert.equal(box.x + box.width / 2, origin.x + nodeWidth / 2);
     assert.equal(box.y + box.height / 2, origin.y + nodeHeight / 2);
     assert.equal(box.width * h, box.height * w);
+  }
+});
+
+test("refocusing centers a node in the editing area at the current zoom", () => {
+  for (const [width, height, zoom] of [
+    [390, 730, 0.85],
+    [1470, 740, 1.36],
+  ]) {
+    const editor = 240;
+    const origin = { x: -480, y: 310 };
+    for (const ratio of ["16:9", "9:16", "1:1"]) {
+      const box = nodeBounds(origin, ratio);
+      const view = frame([box], width, height, editor, zoom);
+      assert.equal(view.zoom, zoom);
+      assert.equal(view.x + (box.x + box.width / 2) * zoom, width / 2);
+      const center = view.y + (box.y + box.height / 2) * zoom;
+      assert.ok(Math.abs(center - (86 + height - editor - 72) / 2) < 1e-6);
+    }
+  }
+});
+
+test("video focus preserves zoom and world coordinates while the dock slides", () => {
+  const box = nodeBounds({ x: -230, y: 410 }, "9:16");
+  const width = 1024,
+    height = 740;
+  const view = frame([box], width, height, { dock: 0 }, 1.44);
+  for (const dock of [0, 140, 300, 210, 275, 0]) {
+    assert.deepEqual(frame([box], width, height, { dock }, view.zoom), view);
+    const fit = frame([box], width, height, { dock });
+    const top = fit.y + box.y * fit.zoom - dock / 2;
+    const bottom = top + box.height * fit.zoom;
+    assert.ok(top >= 86 - 1e-6);
+    assert.ok(bottom <= height - dock - 66 + 1e-6);
+    assert.ok(Math.abs((top + bottom) / 2 - (height - dock + 20) / 2) < 1e-6);
   }
 });
 

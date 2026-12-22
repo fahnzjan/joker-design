@@ -17,7 +17,8 @@ export type Artwork = {
   tags: string[];
   ratio: string;
   model?: string;
-  preview?: boolean;
+  variant?: string;
+  option?: string;
 };
 
 function art(id: string, title: string, prompt: string, ratio: string, ...tags: number[]): Artwork {

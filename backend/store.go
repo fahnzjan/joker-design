@@ -1,15 +1,25 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/text/collate"
+	"golang.org/x/text/language"
 )
 
 type user struct {
@@ -18,45 +28,131 @@ type user struct {
 	Admin    bool   `json:"admin"`
 	Disabled bool   `json:"disabled"`
 }
+
 type account struct {
 	user
 	Salt string
 	Hash string
 }
+
 type model struct {
-	ID     string   `json:"id"`
-	Routes []string `json:"supported_endpoint_types,omitempty"`
+	gatewayChannel string     // request-local protocol selection only
+	Disabled       *bool      `json:"disabled,omitempty"` // omitted by older admin clients
+	VideoProfile   *videoSpec `json:"video_profile,omitempty"`
+	VideoRoute     string     `json:"video_route,omitempty"`
+	Profile        *profile   `json:"profile,omitempty"`
+	ID             string     `json:"id"`
+	Routes         []string   `json:"supported_endpoint_types,omitempty"`
+}
+
+func (m model) isDisabled() bool { return m.Disabled != nil && *m.Disabled }
+
+func (m model) canGenerate() bool {
+	return slices.Contains(m.Routes, "image-generation") || slices.Contains(m.Routes, "openai-image")
 }
 
 func (m model) canEdit() bool {
-	return len(m.Routes) == 0 || slices.Contains(m.Routes, "image-edit") || slices.Contains(m.Routes, "openai-image")
+	return slices.Contains(m.Routes, "image-edit") || slices.Contains(m.Routes, "openai-image")
 }
 
 type tokenInfo struct {
+	NeedsKey bool    `json:"needs_key,omitempty"`
 	ID       string  `json:"id"`
 	Name     string  `json:"name"`
 	Disabled bool    `json:"disabled"`
 	Models   []model `json:"models"`
 }
+
 type credential struct {
 	tokenInfo
 	Key string `json:"key,omitempty"`
 }
+
 type state struct {
-	Users  []account    `json:"users"`
-	Tokens []credential `json:"tokens"`
+	Users    []account          `json:"users"`
+	Tokens   []credential       `json:"tokens"`
+	Sessions map[string]session `json:"sessions,omitempty"`
 }
+
 type session struct {
-	staff   bool
-	uid     string
-	expires time.Time
+	Staff   bool      `json:"staff"`
+	UID     string    `json:"uid"`
+	Expires time.Time `json:"expires"`
 }
+
 type store struct {
-	mu sync.Mutex
-	state
-	dir, setup, primary     string
-	sessions                map[string]session
+	pool                    *pgxpool.Pool
+	dir, setup              string
+	mu                      sync.Mutex // per-process rate limits only
 	attempts, registrations []time.Time
+}
+
+type rejection struct {
+	status int
+	msg    string
+}
+
+func (e rejection) Error() string { return e.msg }
+
+func dbFailed(w http.ResponseWriter, err error) bool {
+	if err == nil {
+		return false
+	}
+	var e rejection
+	var pg *pgconn.PgError
+	switch {
+	case errors.As(err, &e):
+		fail(w, e.status, e.msg)
+	case errors.As(err, &pg) && pg.Code == "23505":
+		fail(w, 409, "名称或记录已存在。")
+	default:
+		fail(w, 503, "数据库暂时不可用，请稍后再试。")
+	}
+	return true
+}
+
+type reader interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+func queryList[T any](ctx context.Context, q reader, sql string, args ...any) ([]T, error) {
+	rows, err := q.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[T])
+}
+
+func (db *store) snapshot(w http.ResponseWriter, r *http.Request, fn func(pgx.Tx) (any, error)) {
+	var result any
+	err := pgx.BeginTxFunc(r.Context(), db.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		var err error
+		result, err = fn(tx)
+		return err
+	})
+	if !dbFailed(w, err) {
+		respond(w, result)
+	}
+}
+
+// Stable Unicode case keys with the same equivalence classes as strings.EqualFold.
+func folded(name string) string {
+	return strings.Map(func(r rune) rune {
+		for {
+			next := unicode.SimpleFold(r)
+			if next <= r {
+				return next
+			}
+			r = next
+		}
+	}, name)
+}
+
+func sortKey(name string) []byte {
+	c := collate.New(language.SimplifiedChinese, collate.Loose, collate.Numeric)
+	var b collate.Buffer
+	return c.KeyFromString(&b, name)
 }
 
 func randomID() string {
@@ -67,58 +163,61 @@ func randomID() string {
 	return hex.EncodeToString(b)
 }
 
-func openStore(dir, primary string) (*store, error) {
+func openStore(ctx context.Context, pool *pgxpool.Pool, dir string) (*store, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	db := &store{dir: dir, primary: primary, sessions: map[string]session{}}
-	data, err := os.ReadFile(filepath.Join(dir, "state.json"))
-	if err == nil {
-		if err = json.Unmarshal(data, &db.state); err != nil {
-			return nil, err
+	db := &store{pool: pool, dir: dir}
+	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, startupLock); err != nil {
+			return err
 		}
-	} else if !os.IsNotExist(err) {
-		return nil, err
-	}
-	// The original secret stays in its existing environment variable/config file.
-	if primary != "" && !slices.ContainsFunc(db.Tokens, func(t credential) bool { return t.ID == "default" }) {
-		info := tokenInfo{ID: "default", Name: "默认令牌"}
-		for _, id := range []string{"gpt-image-2", "gpt-image-2.5", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst"} {
-			info.Models = append(info.Models, model{ID: id})
+		var imported, hasUsers bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM mira_imports WHERE source='legacy-json'),EXISTS(SELECT FROM mira_users)`).Scan(&imported, &hasUsers); err != nil {
+			return err
 		}
-		db.Tokens = append(db.Tokens, credential{tokenInfo: info})
-		if err = db.save(db.state); err != nil {
-			return nil, err
-		}
-	}
-	if len(db.Users) == 0 {
-		name := filepath.Join(dir, "setup-code.txt")
-		b, err := os.ReadFile(name)
-		if os.IsNotExist(err) {
-			db.setup = randomID()
-			if err = os.WriteFile(name, []byte(db.setup), 0600); err != nil {
-				return nil, err
+		if !imported {
+			exists, err := hasLegacyFiles(dir)
+			if err != nil {
+				return err
 			}
-		} else if err != nil {
-			return nil, err
-		} else {
-			db.setup = string(b)
+			if exists {
+				return errors.New("检测到旧版数据，请停写并备份后执行 go run . import-json")
+			}
 		}
-		if len(db.setup) != 48 {
-			return nil, errors.New("invalid setup code file")
+		if _, err := tx.Exec(ctx, "DELETE FROM mira_sessions WHERE expires_at<=now()"); err != nil {
+			return err
 		}
-	}
-	return db, nil
+		if !hasUsers {
+			name := filepath.Join(dir, "setup-code.txt")
+			b, err := os.ReadFile(name)
+			if os.IsNotExist(err) {
+				db.setup = randomID()
+				if err = os.WriteFile(name, []byte(db.setup), 0600); err != nil {
+					return err
+				}
+			} else if err != nil {
+				return err
+			} else {
+				db.setup = string(b)
+			}
+			if len(db.setup) != 48 {
+				return errors.New("invalid setup code file")
+			}
+		}
+
+		return nil
+	})
+	return db, err
 }
 
-// Caller holds mu. Replace the snapshot only after the new file is durable.
-func (db *store) save(next state) error {
-	f, err := os.CreateTemp(db.dir, ".state-")
+func writeFile(path string, write func(io.Writer) error) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".snapshot-")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name())
-	if err = json.NewEncoder(f).Encode(next); err == nil {
+	if err = write(f); err == nil {
 		err = f.Sync()
 	}
 	if closeErr := f.Close(); err == nil {
@@ -127,55 +226,51 @@ func (db *store) save(next state) error {
 	if err != nil {
 		return err
 	}
-	if err = os.Rename(f.Name(), filepath.Join(db.dir, "state.json")); err != nil {
+	return os.Rename(f.Name(), path)
+}
+
+const modelListSQL = `coalesce((SELECT jsonb_agg(m.definition ORDER BY m.position) FROM mira_models m WHERE m.token_id=t.id),'[]'::jsonb)`
+
+// A channel without a stored credential retains its models for admin editing only.
+const disabledSQL = `(t.disabled OR t.secret='')`
+
+func (db *store) enabled(ctx context.Context) ([]credential, error) {
+	return db.channels(ctx, true)
+}
+
+func (db *store) channels(ctx context.Context, withCredential bool) ([]credential, error) {
+	secretColumn := "''::text"
+	if withCredential {
+		secretColumn = "t.secret"
+	}
+	rows, err := db.pool.Query(ctx, `SELECT t.id,t.name,`+secretColumn+","+modelListSQL+` FROM mira_tokens t WHERE NOT `+disabledSQL+` ORDER BY priority`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (credential, error) {
+		var t credential
+		err := row.Scan(&t.ID, &t.Name, &t.Key, &t.Models)
+		return t, err
+	})
+}
+
+func saveModels(ctx context.Context, tx pgx.Tx, t tokenInfo) error {
+	if _, err := tx.Exec(ctx, "DELETE FROM mira_models WHERE token_id=$1", t.ID); err != nil {
 		return err
 	}
-	db.state = next
+	for i, m := range t.Models {
+		online := !m.isDisabled() && (m.configured() || m.videoEnabled())
+		if _, err := tx.Exec(ctx, `INSERT INTO mira_models(token_id,model_id,position,definition,configured) VALUES ($1,$2,$3,$4,$5)`, t.ID, m.ID, i, m, online); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
-func (db *store) key(t credential) string {
-	if t.ID == "default" {
-		return db.primary
+func insertToken(ctx context.Context, tx pgx.Tx, t credential, priority int) error {
+	_, err := tx.Exec(ctx, `INSERT INTO mira_tokens(id,priority,name,folded_name,sort_key,disabled,secret) VALUES($1,$2,$3,$4,$5,$6,$7)`, t.ID, priority, t.Name, folded(t.Name), sortKey(t.Name), t.Disabled, t.Key)
+	if err != nil {
+		return err
 	}
-	return t.Key
-}
-func (db *store) enabled() []credential {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	var tokens []credential
-	for _, t := range db.Tokens {
-		t.Key = db.key(t)
-		if !t.Disabled && t.Key != "" {
-			tokens = append(tokens, t)
-		}
-	}
-	return tokens
-}
-func catalog(tokens []credential) []model {
-	result := []model{}
-	index := map[string]int{}
-	for _, t := range tokens {
-		for _, m := range t.Models {
-			if i, ok := index[m.ID]; ok {
-				if m.canEdit() && !result[i].canEdit() {
-					result[i] = m
-				}
-				continue
-			}
-			index[m.ID] = len(result)
-			result = append(result, m)
-		}
-	}
-	return result
-}
-func selectKey(tokens []credential, id string, edit bool) string {
-	for _, t := range tokens {
-		for _, m := range t.Models {
-			if m.ID == id && (!edit || m.canEdit()) {
-				return t.Key
-			}
-		}
-	}
-	return ""
+	return saveModels(ctx, tx, t.tokenInfo)
 }
