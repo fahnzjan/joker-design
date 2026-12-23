@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 )
@@ -43,48 +44,68 @@ func writeVideoPart(form *multipart.Writer, field string, clip io.Reader) error 
 
 // A merchant that accepts only URLs gets a temporary capability for the
 // rendered selection. Never expose the user's source path or session.
-type videoReference struct {
-	file    *os.File
-	size    int64
-	expires time.Time
-}
+const referenceTTL = 15 * time.Minute
+
 type videoReferences struct {
-	mu    sync.Mutex
-	clips map[string]videoReference
+	mu  sync.Mutex
+	dir string
 }
 
-func (refs *videoReferences) publish(file *os.File, size int64, ttl time.Duration) (string, error) {
+// The API and worker share this directory. Re-arm cleanup after API restarts.
+// Enforce expiration on every read, including when cleanup has been delayed.
+func (refs *videoReferences) scheduleRemoval(path string, modified time.Time) {
+	remaining := time.Until(modified.Add(referenceTTL))
+	if remaining <= 0 {
+		_ = os.Remove(path)
+		return
+	}
+	time.AfterFunc(remaining, func() { _ = os.Remove(path) })
+}
+func (refs *videoReferences) recover() {
+	entries, _ := os.ReadDir(refs.dir)
+	for _, entry := range entries {
+		if info, err := entry.Info(); err == nil && info.Mode().IsRegular() && localVideoID.MatchString(entry.Name()) {
+			refs.scheduleRemoval(filepath.Join(refs.dir, entry.Name()), info.ModTime())
+		}
+	}
+}
+func (refs *videoReferences) publish(source string) (string, error) {
 	refs.mu.Lock()
 	defer refs.mu.Unlock()
-	if len(refs.clips) >= 16 {
+	if err := os.MkdirAll(refs.dir, 0700); err != nil {
+		return "", errors.New("无法创建临时片段目录")
+	}
+	entries, err := os.ReadDir(refs.dir)
+	if err != nil || len(entries) >= 16 {
 		return "", errors.New("临时片段数量已达上限，请稍后重试")
 	}
-	if refs.clips == nil {
-		refs.clips = make(map[string]videoReference)
-	}
+	info, err := os.Stat(source)
 	token := randomID()
-	refs.clips[token] = videoReference{file, size, time.Now().Add(ttl)}
-	time.AfterFunc(ttl, func() {
-		refs.mu.Lock()
-		delete(refs.clips, token)
-		refs.mu.Unlock()
-		file.Close()
-	})
+	target := filepath.Join(refs.dir, token)
+	// Keep only the freshly rendered selection after the edit directory is removed.
+	if err != nil || os.Link(source, target) != nil {
+		return "", errors.New("无法保存临时片段")
+	}
+	refs.scheduleRemoval(target, info.ModTime())
 	return "/video-references/" + token + "/clip.mp4", nil
 }
-
+func (refs *videoReferences) available(token string, reserve time.Duration) bool {
+	if !localVideoID.MatchString(token) {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(refs.dir, token))
+	return err == nil && info.Mode().IsRegular() && time.Until(info.ModTime().Add(referenceTTL)) > reserve
+}
 func (refs *videoReferences) serve(w http.ResponseWriter, r *http.Request) {
-	refs.mu.Lock()
-	ref, ok := refs.clips[r.PathValue("token")]
-	refs.mu.Unlock()
 	w.Header().Set("Cache-Control", "private, no-store")
-	if !ok || !time.Now().Before(ref.expires) {
+	token := r.PathValue("token")
+	if !refs.available(token, 0) {
 		http.NotFound(w, r)
 		return
 	}
 	w.Header().Set("Content-Type", "video/mp4")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	http.ServeContent(w, r, "clip.mp4", time.Time{}, io.NewSectionReader(ref.file, 0, ref.size))
+	http.ServeFile(w, r, filepath.Join(refs.dir, token))
 }
 
 func (s *service) reshoot(w http.ResponseWriter, r *http.Request, u user, info videoInfo, source, tmp string, indices []int, first, last int, in *videoInput) {
@@ -129,11 +150,9 @@ func (s *service) reshoot(w http.ResponseWriter, r *http.Request, u user, info v
 	}
 	var body videoPayload
 	if mode == "url" {
-		// videoMedia removes the temporary directory on return. Only the
-		// open descriptor survives, bounded by the reference lifetime.
-		link, e := s.references.publish(file, stat.Size(), 15*time.Minute)
+		file.Close()
+		link, e := s.references.publish(path)
 		if e != nil {
-			file.Close()
 			fail(w, 429, e.Error())
 			return
 		}

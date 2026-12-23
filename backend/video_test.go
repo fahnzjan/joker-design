@@ -150,10 +150,10 @@ func TestVideoFrameWorkflow(t *testing.T) {
 	file := filepath.Join(dir, "test.mp4")
 	_, err := mediaTool(ctx, "ffmpeg", "-f", "lavfi", "-i", "color=c=red:s=128x96:r=6:d=1", "-f", "lavfi", "-i", "anullsrc=d=1", "-c:v", "libx264", "-c:a", "aac", file)
 	must(t, err)
-	s := service{db: &store{dir: dir}}
+	s := service{db: fixtureStore(t)}
 	original, err := os.ReadFile(file)
 	must(t, err)
-	u := user{ID: "alice"}
+	u := user{ID: "u1"}
 	w := httptest.NewRecorder()
 	s.importVideo(w, httptest.NewRequest("POST", "/videos/import", bytes.NewReader(original)), u)
 	var info videoInfo

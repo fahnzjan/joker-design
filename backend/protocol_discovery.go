@@ -270,6 +270,6 @@ func (v *videoSpec) fromTable(fields docFields, doc string) bool {
 	}
 	p.TaskID = strings.Contains(doc, "/v1/videos/{task_id}")
 	v.Protocol = p
-	*v = v.withDurationDefault()
+	*v = v.withDurationDefault().withParameterDefaults()
 	return v.valid()
 }

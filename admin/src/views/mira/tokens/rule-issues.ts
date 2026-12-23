@@ -1,4 +1,4 @@
-import type { MiraModel } from "@/api/mira/index.ts";
+import type { MiraModel, NumberOptions, VideoRoute } from "@/api/mira/index.ts";
 
 export function supports(model: MiraModel, edit: boolean) {
   const routes = model.supported_endpoint_types;
@@ -63,8 +63,25 @@ function validList(values: string[] | undefined, pattern: RegExp) {
   );
 }
 
+function validNumbers(config: NumberOptions, limit: number) {
+  const valid = (value: number) => Number.isInteger(value) && value > 0 && value <= limit;
+  if (Array.isArray(config))
+    return config.length > 0 && config.every(valid) && new Set(config).size === config.length;
+  return valid(config.min) && valid(config.max) && valid(config.step) && config.min <= config.max;
+}
+
+export function supportedSeconds(video: VideoRoute) {
+  const config = video.durations ?? { min: video.min, max: video.max, step: 1 };
+  if (!validNumbers(config, 60)) return [];
+  if (Array.isArray(config)) return [...config].sort((a, b) => a - b);
+  const { min, max, step } = config;
+  return Array.from({ length: Math.floor((max - min) / step) + 1 }, (_, i) => min + i * step);
+}
+
 export function protocolIssue(model: MiraModel) {
   const ratio = /^[1-9]\d{0,4}:[1-9]\d{0,4}$/;
+  if (model.profile?.counts && !validNumbers(model.profile.counts, 8))
+    return "请检查生成张数，当前支持 1 到 8 张。";
   if (model.profile?.size_mode === "ratios" && !validList(model.profile.ratios, ratio))
     return "请按回车添加画幅，检查是否有重复或无效的画幅。";
   const video = model.video_profile;
@@ -75,16 +92,16 @@ export function protocolIssue(model: MiraModel) {
     video.listing !== model.video_route
   )
     return "请填写商家和有效的 SubRouter 线路编号。";
-  if (
-    !Number.isInteger(video.min) ||
-    !Number.isInteger(video.max) ||
-    video.min < 1 ||
-    video.max > 60 ||
-    video.min > video.max
-  )
-    return "请检查视频时长范围，当前支持 1 到 60 秒。";
+  const seconds = supportedSeconds(video);
+  if (!seconds.length) return "请检查视频时长选项，当前支持 1 到 60 秒。";
   if (!validList(video.resolutions, /^[a-zA-Z0-9_.-]{1,40}$/))
     return "请按回车添加分辨率，检查是否有重复或无效的值。";
   if (!validList(video.ratios, ratio)) return "请按回车添加视频画幅，检查是否有重复或无效的画幅。";
+  if (video.defaultSeconds != null && !seconds.includes(video.defaultSeconds))
+    return "请选择支持的默认时长。";
+  if (video.defaultResolution && !video.resolutions.includes(video.defaultResolution))
+    return "请选择支持的默认分辨率。";
+  if (video.defaultRatio && !video.ratios.includes(video.defaultRatio))
+    return "请选择支持的默认画幅。";
   return "";
 }

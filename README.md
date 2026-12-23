@@ -1,5 +1,9 @@
 ## 小丑创作
 
+[工程架构](docs/architecture.md) · [后端配置](docs/backend.md) · [画布](docs/canvas.md) · [视频创作](docs/video.md)
+
+图片和视频支持独立 Worker 后台生成。请参阅 [Docker 部署与后台生成](docs/docker.md)，可选本机开发模式或全套容器部署。启用队列后需同时运行 API 和 Worker。
+
 在线生图需要 Go 服务和 PostgreSQL。首次使用请先[配置数据库或导入旧版 JSON](docs/backend.md#postgresql)。前端、管理后台与 Go 服务分别启动。
 
 - **Go 后端**：在项目根目录运行 `pnpm backend`（监听 `127.0.0.1:8787`）

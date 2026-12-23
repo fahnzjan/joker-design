@@ -2,6 +2,7 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   devIndicators: false,
+  ...(process.env.MIRA_STANDALONE === "1" ? { output: "standalone" as const } : {}),
   experimental: {
     agentFeedback: true,
   },

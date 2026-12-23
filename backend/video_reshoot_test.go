@@ -128,10 +128,13 @@ func TestReshootSelectedFrames(t *testing.T) {
 }
 
 func TestExpiredReference(t *testing.T) {
-	var refs videoReferences
+	refs := videoReferences{dir: t.TempDir()}
 	f, err := os.CreateTemp(t.TempDir(), "clip")
 	must(t, err)
-	link, err := refs.publish(f, 0, -time.Second)
+	must(t, f.Close())
+	old := time.Now().Add(-referenceTTL - time.Second)
+	must(t, os.Chtimes(f.Name(), old, old))
+	link, err := refs.publish(f.Name())
 	must(t, err)
 	r := httptest.NewRequest("GET", link, nil)
 	r.SetPathValue("token", strings.Split(link, "/")[2])
@@ -140,4 +143,31 @@ func TestExpiredReference(t *testing.T) {
 	if w.Code != 404 {
 		t.Fatal("expired reference accessible")
 	}
+}
+
+func TestSharedReshootReference(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config{VideoReferenceBase: "https://media.example.test"}
+	db := &store{dir: dir}
+	first := makeService(cfg, db, nil)
+	path := filepath.Join(dir, "rendered.mp4")
+	must(t, os.WriteFile(path, []byte("clip"), 0600))
+	link, err := first.references.publish(path)
+	must(t, err)
+	must(t, os.Remove(path))
+	worker := makeService(cfg, db, nil)
+	payload := []byte(`{"reference_videos":["` + cfg.VideoReferenceBase + link + `"]}`)
+	if !worker.validReference(payload) {
+		t.Fatal("lost reference after restart")
+	}
+	h := newService(cfg, db)
+	if call(t, h, "GET", link, "", nil, 200) != "clip" {
+		t.Fatal("incorrect selected clip")
+	}
+	old := time.Now().Add(-referenceTTL - time.Second)
+	must(t, os.Chtimes(filepath.Join(first.references.dir, strings.Split(link, "/")[2]), old, old))
+	if worker.validReference(payload) {
+		t.Fatal("worker accepted expired URL")
+	}
+	call(t, h, "GET", link, "", nil, 404)
 }

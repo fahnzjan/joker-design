@@ -1,0 +1,19 @@
+:80 {
+    @clips {
+        method GET HEAD
+        path_regexp ^/video-references/[0-9a-f]{48}/clip[.]mp4$
+    }
+    handle @clips {
+        reverse_proxy api:8787
+    }
+    @admin path /api/mira/admin /api/mira/admin/*
+    handle @admin {
+        uri strip_prefix /api/mira
+        reverse_proxy api:8787
+    }
+    handle {
+        root * /srv
+        try_files {path} /index.html
+        file_server
+    }
+}

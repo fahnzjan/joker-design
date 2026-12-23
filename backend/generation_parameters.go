@@ -6,12 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"mime"
 	"mime/multipart"
 	"net/http"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -128,52 +125,21 @@ func generationSubmit(path, contentType string, data []byte, key string) *genera
 	return e
 }
 
-// Store video exchanges separately from the small job file read on every
-// canvas refresh. A diagnostic write failure must never trigger a paid retry.
-func saveVideoExchange(dir string, e *generationExchange) {
-	name := "submit.json"
-	if e.Method == "GET" {
-		name = "query.json"
-	}
-	if err := writeFile(filepath.Join(dir, name), func(w io.Writer) error { return json.NewEncoder(w).Encode(e) }); err != nil {
-		log.Print("视频参数归档失败")
-	}
-}
-
 func (db *store) generationDetail(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	id, uid := q.Get("detail"), q.Get("user_id")
 	var params generationParameters
+	sql := `SELECT coalesce(document->'parameters','{}'::jsonb) FROM mira_generations WHERE id=$1 AND user_id=$2`
 	if q.Get("kind") == "video" {
-		if db.dir == "" || !localVideoID.MatchString(id) || uid == "" {
-			http.NotFound(w, r)
-			return
-		}
-		dir := filepath.Join(db.dir, "videos", fingerprint("owner", uid), id)
-		rec, err := readVideo(dir)
-		if err != nil || rec.Info.ID != id || rec.Variant == "" {
-			http.NotFound(w, r)
-			return
-		}
-		for name, dest := range map[string]**generationExchange{"submit.json": &params.Submit, "query.json": &params.Query} {
-			data, err := os.ReadFile(filepath.Join(dir, name))
-			if os.IsNotExist(err) {
-				continue
-			}
-			if err != nil || json.Unmarshal(data, dest) != nil {
-				fail(w, 500, "读取视频参数失败。")
-				return
-			}
-		}
-	} else {
-		err := db.pool.QueryRow(r.Context(), "SELECT coalesce(document->'parameters','{}'::jsonb) FROM mira_generations WHERE id=$1 AND user_id=$2", id, uid).Scan(&params)
-		if errors.Is(err, pgx.ErrNoRows) {
-			http.NotFound(w, r)
-			return
-		}
-		if dbFailed(w, err) {
-			return
-		}
+		sql = `SELECT coalesce(result->'parameters','{}'::jsonb) FROM mira_generation_jobs
+ WHERE id=$1 AND user_id=$2 AND kind='video' AND result->>'variant'<>''`
 	}
-	respond(w, params)
+	err := db.pool.QueryRow(r.Context(), sql, id, uid).Scan(&params)
+	if errors.Is(err, pgx.ErrNoRows) {
+		http.NotFound(w, r)
+		return
+	}
+	if !dbFailed(w, err) {
+		respond(w, params)
+	}
 }

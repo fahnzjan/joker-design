@@ -1,19 +1,10 @@
 "use client";
 
 import { useState, useSyncExternalStore } from "react";
+import { Select } from "./kelo/select";
 import { NearbyImage } from "./nearby-image";
 import { useStudio } from "./studio-shell";
-import {
-  Check,
-  ChevronDown,
-  Grid2X2,
-  Heart,
-  LayoutGrid,
-  Search,
-  X,
-  ImageOff,
-  ArrowUpRight,
-} from "lucide-react";
+import { Grid2X2, Heart, LayoutGrid, Search, X, ImageOff, ArrowUpRight } from "lucide-react";
 import { artworks, cover, categories, type Artwork } from "./gallery";
 
 function watchWidth(callback: () => void) {
@@ -55,9 +46,6 @@ export function Collection({
   const [category, setCategory] = useState(categories[0]);
   const [query, setQuery] = useState("");
   const [compact, setCompact] = useState(false);
-  const [layoutMenu, setLayoutMenu] = useState(false);
-  const [moreMenu, setMoreMenu] = useState(false);
-
   const columns = useSyncExternalStore(watchWidth, columnCount, () => 4);
   const overflowActive = overflowCategories.includes(category);
   const filtered = items.filter(
@@ -83,47 +71,21 @@ export function Collection({
                   aria-pressed={category === name}
                   onClick={() => {
                     setCategory(name);
-                    setMoreMenu(false);
                   }}
                 >
                   {name}
                 </button>
               ))}
               {overflowCategories.length > 0 && (
-                <div
-                  className="category-more-wrap"
-                  onBlur={(event) => {
-                    if (!event.currentTarget.contains(event.relatedTarget)) setMoreMenu(false);
-                  }}
-                >
-                  <button
-                    type="button"
-                    className="category-more-btn"
-                    aria-pressed={overflowActive}
-                    aria-expanded={moreMenu}
-                    onClick={() => setMoreMenu((open) => !open)}
-                  >
-                    <span>{overflowActive ? category : "更多"}</span>
-                    <ChevronDown size={14} aria-hidden="true" />
-                  </button>
-                  {moreMenu && (
-                    <div className="menu">
-                      {overflowCategories.map((name) => (
-                        <button
-                          key={name}
-                          type="button"
-                          onClick={() => {
-                            setCategory(name);
-                            setMoreMenu(false);
-                          }}
-                        >
-                          {name}
-                          {category === name && <Check size={15} />}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
+                <Select
+                  className="category-more-btn"
+                  aria-label="更多灵感分类"
+                  data-active={overflowActive}
+                  value={overflowActive ? category : null}
+                  placeholder="更多"
+                  onChange={setCategory}
+                  options={overflowCategories.map((value) => ({ value, label: value }))}
+                />
               )}
             </div>
           )}
@@ -144,36 +106,15 @@ export function Collection({
               </button>
             )}
           </label>
-          <div
-            className="layout-control"
-            onBlur={(event) => {
-              if (!event.currentTarget.contains(event.relatedTarget)) setLayoutMenu(false);
-            }}
-          >
-            <button
-              className="layout-button"
-              aria-label="切换布局"
-              aria-expanded={layoutMenu}
-              onClick={() => setLayoutMenu(!layoutMenu)}
-            >
-              {compact ? <Grid2X2 size={18} /> : <LayoutGrid size={18} />}
-            </button>
-            {layoutMenu && (
-              <div className="menu right">
-                {["瀑布流", "方格"].map((name, index) => (
-                  <button
-                    key={name}
-                    onClick={() => {
-                      setCompact(!!index);
-                      setLayoutMenu(false);
-                    }}
-                  >
-                    {name} {compact === !!index && <Check size={15} />}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
+          <Select
+            className="layout-button"
+            aria-label="切换布局"
+            value={compact ? "方格" : "瀑布流"}
+            hideChevron
+            displayValue={compact ? <Grid2X2 size={18} /> : <LayoutGrid size={18} />}
+            options={["瀑布流", "方格"].map((value) => ({ value, label: value }))}
+            onChange={(name) => setCompact(name === "方格")}
+          />
         </div>
       </div>
       {explore && (

@@ -128,7 +128,7 @@ func (db *store) listTokens(w http.ResponseWriter, r *http.Request, admin user) 
 		for _, item := range items {
 			for _, m := range item.Models {
 				if v := m.VideoProfile; v != nil {
-					*v = v.withDurationDefault()
+					*v = v.withDurationDefault().withParameterDefaults()
 				}
 			}
 		}

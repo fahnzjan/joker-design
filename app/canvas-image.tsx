@@ -8,6 +8,8 @@ import {
   type Size,
 } from "./image-levels";
 import type { Bounds } from "./workflow";
+import type { RunningJob } from "./image-jobs";
+import { GenerationCharge, useChargeFinish } from "./generation-charge";
 
 type Layer = { url: string; size: Size; detail?: ReturnType<typeof imageLevels>["detail"] };
 
@@ -64,7 +66,52 @@ type Props = {
   measure: (width: number, height: number) => void;
 };
 
-export function CanvasImage(props: Props) {
+export function ImageNode({
+  job,
+  result,
+  visible,
+  ...props
+}: Props & { job?: RunningJob; result?: string; visible: boolean }) {
+  const finishing = useChargeFinish(!!job, result, job?.preview);
+  const source = job?.preview ?? finishing?.preview ?? props.src;
+  // Decode the result behind the last fill. Keep the keyed image mounted
+  // when it becomes visible so workspace previews are not requested twice.
+  const sources = finishing && props.src !== source ? [source, props.src] : [source];
+  return (
+    <>
+      {visible &&
+        sources.map(
+          (src, index) =>
+            src && (
+              <div
+                key={src}
+                style={{ position: "absolute", inset: 0, visibility: index ? "hidden" : "visible" }}
+              >
+                <CanvasImage
+                  {...props}
+                  src={src}
+                  pending={props.pending && !job && !finishing}
+                  size={src === props.src ? props.size : undefined}
+                  measure={(width, height) => {
+                    if (src === props.src) props.measure(width, height);
+                  }}
+                />
+              </div>
+            ),
+        )}
+      {(job || finishing) && (
+        <GenerationCharge
+          label={job && !job.started ? "等待生成" : "图片生成中"}
+          progress={job?.progress}
+          estimatedProgress={job?.estimatedProgress}
+          finishing={!!finishing}
+        />
+      )}
+    </>
+  );
+}
+
+function CanvasImage(props: Props) {
   const { src, alt, pending, measure } = props;
   const [fallback, setFallback] = useState(false);
   if (fallback || !workspaceImage.test(src)) {
@@ -72,6 +119,7 @@ export function CanvasImage(props: Props) {
       <Image
         fill
         unoptimized
+        loading="eager"
         draggable={false}
         src={src}
         alt={alt}

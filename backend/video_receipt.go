@@ -202,6 +202,7 @@ func (out *videoReply) decodeWithKey(res *http.Response, key string) error {
 	_, out.meta.HasTaskID = fields["task_id"]
 	_ = json.Unmarshal(fields["id"], &out.ID)
 	_ = json.Unmarshal(fields["task_id"], &out.TaskID)
+	out.Progress = taskProgress(fields["progress"])
 	_ = json.Unmarshal(fields["status"], &out.Status)
 	_ = json.Unmarshal(fields["video_url"], &out.VideoURL)
 	if json.Unmarshal(fields["task_result"], &out.Result) != nil {
@@ -220,6 +221,7 @@ func (rec *videoRecord) submitted(spec videoSpec, out videoReply, err error, sta
 		}
 	} else {
 		rec.UpstreamID = spec.jobID(out)
+		rec.Info.Progress = out.Progress
 		switch {
 		case out.Status == "failed":
 			rec.Info.Status, code = "failed", "failed"

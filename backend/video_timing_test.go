@@ -25,8 +25,8 @@ func TestVideoTimingBoundaries(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			s := service{db: &store{dir: t.TempDir()}}
-			owner := user{ID: "test-owner"}
+			s := service{db: fixtureStore(t)}
+			owner := user{ID: "u1"}
 			info := videoInfo{ID: randomID(), Status: "completed"}
 			dir := s.videoDir(owner, info.ID)
 			must(t, os.MkdirAll(dir, 0700))
@@ -36,7 +36,7 @@ func TestVideoTimingBoundaries(t *testing.T) {
 				"-vf", tc.filter, "-fps_mode", "passthrough", "-bf", "0", "-c:v", "libx264", "-crf", "0", "-c:a", "aac", source)
 			must(t, err)
 			must(t, probeVideo(ctx, source, &info))
-			must(t, saveVideo(dir, videoRecord{Info: info}))
+			must(t, s.db.insertClip(t.Context(), owner.ID, info))
 			original, err := os.ReadFile(source)
 			must(t, err)
 			// A chirp has a distinct frequency at every point. Compare decoded

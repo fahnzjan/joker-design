@@ -2,6 +2,26 @@ import type { Draft } from "./workflow";
 
 export const imageAPI = "/api/mira";
 
+export type NumberOptions = number[] | { min: number; max: number; step: number };
+
+export function numberOptions(config: NumberOptions, limit: number): number[] {
+  const valid = (n: number) => Number.isInteger(n) && n >= 1 && n <= limit;
+  if (Array.isArray(config)) {
+    if (config.length > limit || !config.every(valid) || new Set(config).size !== config.length)
+      return [];
+    return [...config].sort((a, b) => a - b);
+  }
+  if (!config) return [];
+  const { min, max, step } = config;
+  if (!valid(min) || !valid(max) || min > max || !valid(step)) return [];
+  return Array.from({ length: Math.floor((max - min) / step) + 1 }, (_, i) => min + i * step);
+}
+
+// Options are sorted, so a tie keeps the smaller batch or shorter duration.
+export function nearestOption(options: number[], current: number) {
+  return options.reduce((best, n) => (Math.abs(n - current) < Math.abs(best - current) ? n : best));
+}
+
 export type Frame = { ratio: string; pixels?: string; custom?: boolean };
 export type ModelOption = {
   frames?: Frame[];
@@ -13,7 +33,13 @@ export type ModelOption = {
   ratio?: string;
   pixels?: string;
 };
-export type Model = { id: string; variant: string; label: string; options: ModelOption[] };
+export type Model = {
+  id: string;
+  variant: string;
+  label: string;
+  options: ModelOption[];
+  counts: number[];
+};
 
 const code = /^[a-f0-9]{32}$/;
 export function parseModels(payload: { data?: unknown }): Model[] {
@@ -45,10 +71,14 @@ export function parseModels(payload: { data?: unknown }): Model[] {
                 (f.pixels === undefined || /^[1-9]\d{0,4}x[1-9]\d{0,4}$/.test(f.pixels)),
             ))),
     );
-    if (!options.length) continue;
+    const counts = numberOptions(
+      item.counts === undefined ? { min: 1, max: 8, step: 1 } : item.counts,
+      8,
+    );
+    if (!options.length || !counts.length) continue;
     seen.add(item.variant);
     const label = [item.id, item.provider].filter(Boolean).join(" · ");
-    models.push({ id: item.id, variant: item.variant, label, options });
+    models.push({ id: item.id, variant: item.variant, label, options, counts });
   }
   const labels = models.map((m) => m.label);
   for (const model of models) {
@@ -125,7 +155,11 @@ export function selectDraft(models: Model[], draft: Draft): Draft {
     model.options.find((o) => o.code === draft.option) ??
     model.options.find((o) => o.tier && o.tier === draft.resolution) ??
     model.options[0];
-  return { ...draft, ...choice(model, option, draft.ratio) };
+  return {
+    ...draft,
+    ...choice(model, option, draft.ratio),
+    count: nearestOption(model.counts, draft.count),
+  };
 }
 
 export async function listModels(signal: AbortSignal): Promise<Model[]> {

@@ -48,6 +48,7 @@ func TestVideoResultContentEndpoint(t *testing.T) {
 
 // Both transports are in-memory. Never access a real API, user, or credential.
 func TestVideoContentRecovery(t *testing.T) {
+	db := fixtureStore(t)
 	sample, err := os.ReadFile("../docs/frame-check-48.mp4")
 	must(t, err)
 	const cdn = "https://cdn.invalid/movie.mp4"
@@ -104,16 +105,16 @@ func TestVideoContentRecovery(t *testing.T) {
 			}
 			rec := videoRecord{Info: videoInfo{ID: randomID(), Status: "in_progress", Receipt: &videoReceipt{Stage: "submit", Code: "accepted"},
 				LastQuery: &videoReceipt{Stage: "download", Code: "download", HTTP: 200}}, UpstreamID: "test_job"}
-			must(t, saveVideo(dir, rec))
-			rec, err := readVideo(dir)
+			must(t, db.insertVideo(t.Context(), "u1", rec, videoChoice{}, videoPayload{}))
+			rec, err := db.readVideo(t.Context(), "u1", rec.Info.ID)
 			must(t, err)
 			out := videoReply{Status: "completed", meta: videoReceipt{HTTP: 200}}
 			if tc.direct != "" {
 				must(t, json.Unmarshal([]byte(`{"videos":[{"url":"`+tc.direct+`"}]}`), &out.Result))
 			}
 			rec.queried(t.Context(), dir, videoSpecs[0], out, nil, time.Now(), dl)
-			must(t, saveVideo(dir, rec))
-			got, err := readVideo(dir)
+			must(t, db.saveVideo(t.Context(), "u1", rec))
+			got, err := db.readVideo(t.Context(), "u1", rec.Info.ID)
 			must(t, err)
 			if got.Info.Status != "completed" || got.Info.Frames != 48 || got.Info.Width != 960 || got.Info.Height != 540 ||
 				got.Info.LastQuery.ContentHTTP != tc.status || got.Info.LastQuery.Code != "ok" || got.Info.Receipt.Code != "accepted" || got.UpstreamID != "test_job" {
@@ -127,8 +128,8 @@ func TestVideoContentRecovery(t *testing.T) {
 			if !bytes.Equal(b, sample) {
 				t.Fatal("downloaded file differs")
 			}
-			job, err := os.ReadFile(filepath.Join(dir, "job.json"))
-			must(t, err)
+			var job []byte
+			must(t, db.pool.QueryRow(t.Context(), "SELECT result FROM mira_generation_jobs WHERE id=$1", rec.Info.ID).Scan(&job))
 			if bytes.Contains(job, []byte(".invalid")) {
 				t.Fatal("media URL persisted")
 			}

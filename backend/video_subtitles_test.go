@@ -21,14 +21,14 @@ func TestVideoSubtitleTiming(t *testing.T) {
 }
 
 func TestVideoSubtitlesNoAudio(t *testing.T) {
-	s := service{db: &store{dir: t.TempDir()}}
-	owner := user{ID: "alice"}
+	s := service{db: fixtureStore(t)}
+	owner := user{ID: "u1"}
 	id := randomID()
 	dir := s.videoDir(owner, id)
 	must(t, os.MkdirAll(dir, 0700))
 	_, err := mediaTool(t.Context(), "ffmpeg", "-f", "lavfi", "-i", "color=s=160x90:r=10:d=1", "-c:v", "libx264", filepath.Join(dir, "source.mp4"))
 	must(t, err)
-	must(t, saveVideo(dir, videoRecord{Info: videoInfo{ID: id, Status: "completed"}}))
+	must(t, s.db.insertClip(t.Context(), owner.ID, videoInfo{ID: id, Status: "completed"}))
 	for _, tc := range []struct {
 		u    user
 		code int

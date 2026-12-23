@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { Select } from "../kelo/select";
+import { useEffect, useId, useState } from "react";
 import { Pencil, X } from "lucide-react";
 import { defaultSubtitleStyle } from "./timeline-model";
 import { problem, videoRequest, type Subtitle, type SubtitleStyle } from "./video-api";
@@ -68,6 +69,7 @@ export function SubtitlePanel({
   update: (style: SubtitleStyle, all?: boolean) => void;
   close: () => void;
 }) {
+  const controlsId = useId();
   const style = cue.style ?? defaultSubtitleStyle;
   const change = (patch: Partial<SubtitleStyle>) => update({ ...style, ...patch });
   return (
@@ -76,29 +78,33 @@ export function SubtitlePanel({
         <Pencil size={14} />
         编辑文字
       </button>
-      <label>
+      <label htmlFor={controlsId + "-font"}>
         字体
-        <select
+        <Select<SubtitleStyle["font"]>
+          id={controlsId + "-font"}
           aria-label="字体"
+          disabled={disabled}
           value={style.font}
-          onChange={(e) => change({ font: e.target.value as SubtitleStyle["font"] })}
-        >
-          <option value="sans">黑体</option>
-          <option value="bold">粗黑体</option>
-          <option value="serif">宋体</option>
-        </select>
+          onChange={(font) => change({ font })}
+          options={[
+            { value: "sans", label: "黑体" },
+            { value: "bold", label: "粗黑体" },
+            { value: "serif", label: "宋体" },
+          ]}
+        />
       </label>
-      <label>
+      <label htmlFor={controlsId + "-fontSize"}>
         字号
-        <select
+        <Select<SubtitleStyle["fontSize"]>
+          id={controlsId + "-fontSize"}
           aria-label="字号"
+          disabled={disabled}
           value={style.fontSize}
-          onChange={(e) => change({ fontSize: Number(e.target.value) })}
-        >
-          {[16, 20, 24, 28, 32, 36, 40, 44, 48, 54, 60, 64, 72, 80, 96, 108, 120].map((size) => (
-            <option key={size}>{size}</option>
-          ))}
-        </select>
+          onChange={(fontSize) => change({ fontSize })}
+          options={[16, 20, 24, 28, 32, 36, 40, 44, 48, 54, 60, 64, 72, 80, 96, 108, 120].map(
+            (value) => ({ value, label: value }),
+          )}
+        />
       </label>
       <label>
         颜色
@@ -108,19 +114,19 @@ export function SubtitlePanel({
           onChange={(e) => change({ color: e.target.value })}
         />
       </label>
-      <label>
+      <label htmlFor={controlsId + "-strokeWidth"}>
         描边
-        <select
+        <Select<SubtitleStyle["strokeWidth"]>
+          id={controlsId + "-strokeWidth"}
           aria-label="描边"
+          disabled={disabled}
           value={style.strokeWidth}
-          onChange={(e) => change({ strokeWidth: Number(e.target.value) })}
-        >
-          {[0, 1, 2, 3, 4, 5, 6, 7, 8].map((width) => (
-            <option key={width} value={width}>
-              {width ? width + " px" : "无"}
-            </option>
-          ))}
-        </select>
+          onChange={(strokeWidth) => change({ strokeWidth })}
+          options={[0, 1, 2, 3, 4, 5, 6, 7, 8].map((value) => ({
+            value,
+            label: value ? value + " px" : "无",
+          }))}
+        />
       </label>
       <input
         aria-label="描边颜色"
@@ -143,28 +149,30 @@ export function SubtitlePanel({
           }
         />
       </label>
-      <select
+      <Select<SubtitleStyle["backgroundOpacity"]>
         aria-label="背景不透明度"
+        disabled={disabled}
         value={style.backgroundOpacity}
-        onChange={(e) => change({ backgroundOpacity: Number(e.target.value) })}
-      >
-        {[0, 20, 40, 60, 80, 100].map((n) => (
-          <option key={n} value={n}>
-            {n ? n + "%" : "透明"}
-          </option>
-        ))}
-      </select>
-      <label>
+        onChange={(backgroundOpacity) => change({ backgroundOpacity })}
+        options={[0, 20, 40, 60, 80, 100].map((value) => ({
+          value,
+          label: value ? value + "%" : "透明",
+        }))}
+      />
+      <label htmlFor={controlsId + "-position"}>
         位置
-        <select
+        <Select<SubtitleStyle["position"]>
+          id={controlsId + "-position"}
           aria-label="位置"
+          disabled={disabled}
           value={style.position}
-          onChange={(e) => change({ position: e.target.value as SubtitleStyle["position"] })}
-        >
-          <option value="top">上</option>
-          <option value="middle">中</option>
-          <option value="bottom">下</option>
-        </select>
+          onChange={(position) => change({ position })}
+          options={[
+            { value: "top", label: "上" },
+            { value: "middle", label: "中" },
+            { value: "bottom", label: "下" },
+          ]}
+        />
       </label>
       <button type="button" className="apply-subtitles" onClick={() => update(style, true)}>
         应用到全部字幕

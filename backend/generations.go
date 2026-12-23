@@ -20,6 +20,25 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// Providers return either a percentage or a string such as "37%". Ignore
+// malformed optional metadata without losing an otherwise valid task receipt.
+func taskProgress(raw json.RawMessage) *float64 {
+	if len(raw) == 0 || len(raw) > 32 {
+		return nil
+	}
+	value := string(raw)
+	if raw[0] == '"' {
+		if json.Unmarshal(raw, &value) != nil {
+			return nil
+		}
+		value = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(value), "%"))
+	}
+	if n, err := strconv.ParseFloat(value, 64); err == nil && n >= 0 && n <= 100 {
+		return &n
+	}
+	return nil
+}
+
 type tokenUsage struct {
 	InputTokens  int `json:"input_tokens,omitempty"`
 	OutputTokens int `json:"output_tokens,omitempty"`
@@ -210,6 +229,12 @@ func insertGeneration(ctx context.Context, q pgx.Tx, rec generationRecord) error
 // Serialize the retention cutoff with inserts. Remove files only after commit,
 // and only if they belong to the evicted record, never workspace images.
 func (db *store) addGeneration(ctx context.Context, rec generationRecord) error {
+	return db.addGenerationWithJob(ctx, rec, nil)
+}
+func (db *store) addGenerationWithJob(ctx context.Context, rec generationRecord, job *generationJob) error {
+	if job != nil && job.ID != rec.ID {
+		return errors.New("invalid job")
+	}
 	var pruned []generationRecord
 	err := pgx.BeginFunc(ctx, db.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(71293814502)"); err != nil {
@@ -218,10 +243,15 @@ func (db *store) addGeneration(ctx context.Context, rec generationRecord) error 
 		if err := insertGeneration(ctx, tx, rec); err != nil {
 			return err
 		}
+		if job != nil {
+			if err := job.insert(ctx, tx); err != nil {
+				return err
+			}
+		}
 		var err error
 		pruned, err = queryList[generationRecord](ctx, tx, `DELETE FROM mira_generations WHERE position <= (
     SELECT position FROM mira_generations ORDER BY position DESC OFFSET $1 LIMIT 1
-  ) RETURNING document`, maxGenerationRecords)
+  ) AND NOT EXISTS(SELECT FROM mira_generation_jobs j WHERE j.id=mira_generations.id AND j.phase IN ('queued','sending','polling')) RETURNING document`, maxGenerationRecords)
 		return err
 	})
 	if err != nil {
@@ -272,6 +302,13 @@ func (db *store) archiveImages(recordID string, imgs []image) ([]string, []remot
 	assets := make([]string, 0, len(imgs))
 	var jobs []remoteAssetJob
 	for idx, img := range imgs {
+		if header, content, ok := strings.Cut(img.URL, ","); ok && img.Base64 == "" {
+			switch strings.ToLower(header) {
+			case "data:image/png;base64", "data:image/jpeg;base64", "data:image/jpg;base64", "data:image/webp;base64":
+				img.Base64 = content
+				img.URL = ""
+			}
+		}
 		if img.Base64 != "" {
 			decoded, err := base64.StdEncoding.DecodeString(img.Base64)
 			if err == nil && len(decoded) > 0 {
@@ -304,7 +341,7 @@ type remoteAssetJob struct {
 
 func shouldArchiveURL(raw string) bool {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+	if err != nil || !validMediaURL(u) {
 		return false
 	}
 	host := strings.ToLower(u.Hostname())
@@ -313,42 +350,55 @@ func shouldArchiveURL(raw string) bool {
 
 func (s *service) archiveRemoteAssets(jobs []remoteAssetJob) {
 	for _, job := range jobs {
-		go func(j remoteAssetJob) {
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, j.rawURL, nil)
-			if err != nil {
-				return
-			}
-			res, err := s.client.Do(req)
-			if err != nil {
-				return
-			}
-			defer res.Body.Close()
-			if res.StatusCode != http.StatusOK {
-				return
-			}
-			const maxAssetBytes = 16 << 20
-			content, err := io.ReadAll(io.LimitReader(res.Body, maxAssetBytes+1))
-			if err != nil || len(content) == 0 || len(content) > maxAssetBytes {
-				return
-			}
-			ext := mimeExt(http.DetectContentType(content))
-			if ext == "" {
-				return
-			}
-			name := j.recordID + "-" + strconv.Itoa(j.index) + "." + ext
-			saved, err := s.db.writeAsset(name, content)
-			if err != nil || saved == "" {
-				return
-			}
-			s.db.updateGeneration(j.recordID, func(rec *generationRecord) {
-				if j.index >= 0 && j.index < len(rec.Assets) && rec.Assets[j.index] == j.rawURL {
-					rec.Assets[j.index] = saved
-				}
-			})
-		}(job)
+		go s.archiveRemoteAsset(job)
 	}
+}
+func (s *service) archiveRemoteAsset(j remoteAssetJob) {
+	saved := s.downloadImageAsset(j)
+	if saved == "" {
+		return
+	}
+	s.db.updateGeneration(j.recordID, func(rec *generationRecord) {
+		if j.index >= 0 && j.index < len(rec.Assets) && rec.Assets[j.index] == j.rawURL {
+			rec.Assets[j.index] = saved
+		}
+	})
+}
+
+func (s *service) downloadImageAsset(j remoteAssetJob) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, j.rawURL, nil)
+	if err != nil {
+		return ""
+	}
+	client := *s.client
+	if client.Transport == nil {
+		client.Transport = publicMediaTransport()
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return ""
+	}
+	const maxAssetBytes = 16 << 20
+	content, err := io.ReadAll(io.LimitReader(res.Body, maxAssetBytes+1))
+	if err != nil || len(content) == 0 || len(content) > maxAssetBytes {
+		return ""
+	}
+	ext := mimeExt(http.DetectContentType(content))
+	if ext == "" {
+		return ""
+	}
+	name := j.recordID + "-" + strconv.Itoa(j.index) + "." + ext
+	saved, err := s.db.writeAsset(name, content)
+	if err != nil {
+		return ""
+	}
+	return saved
 }
 
 func statsFor(ctx context.Context, q reader, where string, args ...any) (generationStats, error) {
@@ -470,7 +520,12 @@ func (db *store) serveAsset(w http.ResponseWriter, r *http.Request, admin user) 
 		http.NotFound(w, r)
 		return
 	}
-	content, err := os.ReadFile(filepath.Join(db.dir, "assets", name))
+	path := filepath.Join(db.dir, "assets", name)
+	if err := db.ensureMedia(r.Context(), path); err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	content, err := os.ReadFile(path)
 	if err != nil {
 		http.NotFound(w, r)
 		return

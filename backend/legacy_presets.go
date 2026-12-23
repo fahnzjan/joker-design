@@ -65,14 +65,14 @@ func reviewedModel(id string) bool {
 
 // Defaults for records saved before profiles existed and for offline setup.
 var videoSpecs = []videoSpec{
-	{Listing: "6225", Provider: "PixStudio", Model: "minimax-h3", Min: 1, Max: 15, Resolutions: []string{"480p", "768p"}, Ratios: []string{"16:9", "9:16", "1:1"},
-		Protocol: &videoProtocol{Format: "multipart", Duration: "seconds", Ratio: "size", Result: "task_result.videos[0].url", Content: true}},
-	{Listing: "11101", Provider: "PixStudio", Model: "wan3.0-video", Min: 2, Max: 30, Resolutions: []string{"480P", "720P", "1080P"}, Ratios: []string{"16:9", "9:16", "1:1", "4:3", "3:4"}, Audio: true,
-		Protocol: &videoProtocol{Format: "json", Duration: "seconds", Ratio: "size", Audio: "generate_audio", Result: "task_result.videos[0].url"}},
-	{Listing: "30657", Provider: "7Code", Model: "seedance-2.0-fast", Min: 4, Max: 15, Resolutions: []string{"480p", "720p", "1080p"}, Ratios: []string{"16:9", "9:16", "1:1"}, Audio: true,
-		Protocol: &videoProtocol{Format: "json", Duration: "duration", Ratio: "ratio", Audio: "generate_audio", Result: "video_url", TaskID: true}},
-	{Listing: "31020", Provider: "PixStudio", Model: "kling-v4.5-preview", Min: 3, Max: 45, Resolutions: []string{"1080p", "480p"}, Ratios: []string{"16:9", "9:16", "4:3", "3:4", "1:1", "21:9"}, FixedAudio: true,
-		Protocol: &videoProtocol{Format: "json", Duration: "seconds", Ratio: "size", Result: "task_result.videos[0].url"}},
+	videoSpec{Listing: "6225", Provider: "PixStudio", Model: "minimax-h3", Durations: &numberOptions{Min: 1, Max: 15, Step: 1}, Resolutions: []string{"480p", "768p"}, Ratios: []string{"16:9", "9:16", "1:1"},
+		Protocol: &videoProtocol{Format: "multipart", Duration: "seconds", Ratio: "size", Result: "task_result.videos[0].url", Content: true}}.withParameterDefaults(),
+	videoSpec{Listing: "11101", Provider: "PixStudio", Model: "wan3.0-video", Durations: &numberOptions{Min: 2, Max: 30, Step: 1}, Resolutions: []string{"480P", "720P", "1080P"}, Ratios: []string{"16:9", "9:16", "1:1", "4:3", "3:4"}, Audio: true,
+		Protocol: &videoProtocol{Format: "json", Duration: "seconds", Ratio: "size", Audio: "generate_audio", Result: "task_result.videos[0].url"}}.withParameterDefaults(),
+	videoSpec{Listing: "30657", Provider: "7Code", Model: "seedance-2.0-fast", Durations: &numberOptions{Min: 4, Max: 15, Step: 1}, Resolutions: []string{"480p", "720p", "1080p"}, Ratios: []string{"16:9", "9:16", "1:1"}, Audio: true,
+		Protocol: &videoProtocol{Format: "json", Duration: "duration", Ratio: "ratio", Audio: "generate_audio", Result: "video_url", TaskID: true}}.withParameterDefaults(),
+	videoSpec{Listing: "31020", Provider: "PixStudio", Model: "kling-v4.5-preview", Durations: &numberOptions{Min: 3, Max: 45, Step: 1}, Resolutions: []string{"1080p", "480p"}, Ratios: []string{"16:9", "9:16", "4:3", "3:4", "1:1", "21:9"}, FixedAudio: true,
+		Protocol: &videoProtocol{Format: "json", Duration: "seconds", Ratio: "size", Result: "task_result.videos[0].url"}}.withParameterDefaults(),
 }
 
 // Legacy profiles have no protocol field. Match only known SubRouter channels,

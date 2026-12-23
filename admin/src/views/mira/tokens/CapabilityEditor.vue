@@ -78,7 +78,7 @@
         </el-select>
       </div>
       <div class="size-policy">
-        <span>图片数量</span>
+        <span>单次请求 n</span>
         <el-select
           aria-label="图片数量"
           :model-value="model.profile?.count || 'auto'"
@@ -89,6 +89,14 @@
           <el-option label="发送 n = 1" value="one" />
         </el-select>
       </div>
+      <NumberOptionsEditor
+        label="生成张数"
+        unit="张"
+        :limit="8"
+        :disabled="disabled"
+        :model-value="model.profile?.counts ?? { min: 1, max: 8, step: 1 }"
+        @update:model-value="ensureProfile().counts = $event"
+      />
       <div v-if="sizeMode === 'ratios'" class="size-policy">
         <span>可选画幅</span>
         <el-input-tag
@@ -266,6 +274,7 @@ import type {
   ModelPreset,
 } from "@/api/mira/index.ts";
 import VideoSettings from "./VideoSettings.vue";
+import NumberOptionsEditor from "./NumberOptionsEditor.vue";
 import { ruleIssues, supports } from "./rule-issues";
 
 const props = defineProps<{

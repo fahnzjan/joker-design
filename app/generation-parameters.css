@@ -1,0 +1,112 @@
+.parameter-trigger[data-popup-open] svg:last-child {
+  transform: rotate(180deg);
+}
+.parameter-positioner {
+  z-index: 1040;
+}
+.parameter-panel {
+  display: grid;
+  gap: 18px;
+  width: min(410px, 100vw - 24px, var(--available-width));
+  max-height: var(--available-height);
+  padding: 16px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  border: 1px solid #ffffff1a;
+  border-radius: var(--picker-radius);
+  background: #1e1f22f5;
+  backdrop-filter: blur(24px);
+  box-shadow: 0 12px 36px #0006;
+  color: #b6bac2;
+  font-size: 12px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  outline: none;
+}
+.parameter-panel [role="alert"] {
+  color: #ffad91;
+}
+.parameter-group {
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+}
+.parameter-strip {
+  display: flex;
+  flex-wrap: wrap;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 8px;
+  background: #ffffff0a;
+}
+.parameter-strip button {
+  flex: 1 1 32px;
+  min-width: 0;
+  min-height: 32px;
+  border-radius: inherit;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  padding: 4px 2px;
+}
+.parameter-strip.ratios button {
+  flex-basis: 39px;
+  flex-direction: column;
+  gap: 5px;
+  min-height: 56px;
+}
+.parameter-strip.ratios:has(button:nth-child(10)) button {
+  flex-basis: 20%;
+}
+.parameter-strip.ratios:has(button:nth-child(11)) button {
+  flex-basis: 16.66%;
+}
+.parameter-strip button:hover {
+  background: #ffffff0f;
+  color: #fff;
+}
+.parameter-strip button[aria-pressed="true"] {
+  background: #ffffff21;
+  color: #fff;
+  font-weight: 500;
+}
+.parameter-panel .kelo-select {
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  background: #ffffff0a;
+  border-radius: 8px;
+  text-align: left;
+  color: #f4f5f6;
+}
+.parameter-panel .kelo-select:hover,
+.parameter-panel .kelo-select[data-popup-open] {
+  background: #ffffff16;
+}
+.parameter-panel .kelo-select span:has(> svg) {
+  align-items: center;
+  gap: 6px;
+}
+@media (max-width: 410px) {
+  .parameter-panel {
+    padding: 12px;
+  }
+  .parameter-strip.ratios:has(button:nth-child(7)):not(:has(button:nth-child(11))) button {
+    flex-basis: 20%;
+  }
+}
+@media (max-height: 700px) {
+  .parameter-panel {
+    gap: 10px;
+    padding: 10px;
+  }
+  .parameter-group {
+    gap: 4px;
+  }
+  .parameter-strip.ratios button {
+    min-height: 46px;
+    gap: 2px;
+  }
+}

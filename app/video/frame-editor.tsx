@@ -1,3 +1,4 @@
+import { Select } from "../kelo/select";
 import {
   useCallback,
   useEffect,
@@ -52,7 +53,9 @@ import {
   type Span,
   type Subtitle,
 } from "./video-api";
+import { useVideoChoice } from "./use-video-choice";
 import { createPortal } from "react-dom";
+import type { VideoJobs } from "./use-video-jobs";
 import { videoDraft, type Draft } from "../workflow";
 import {
   changeFrame,
@@ -76,7 +79,7 @@ import {
 } from "./timeline-model";
 import { Timeline, useTimelineCache } from "./timeline";
 import { SubtitleLayer, SubtitlePanel } from "./subtitle-editor";
-import { VideoProgress } from "./video-progress";
+import { GenerationCharge, useChargeFinish } from "../generation-charge";
 import "./video.css";
 
 function useRevokeURL(url?: string) {
@@ -224,7 +227,9 @@ type Props = {
   focused: boolean;
   poster?: string;
   draft: Draft;
-  shared?: TimelineData;
+  boardTimeline?: TimelineData;
+  sharedOpen: boolean;
+  onSharedOpen: (open: boolean) => void;
   sharedHistory?: TimelineHistory;
   sharedCache: ReturnType<typeof useTimelineCache>;
   timelineExport: ReturnType<typeof useTimelineExport>;
@@ -233,7 +238,7 @@ type Props = {
   tools: HTMLDivElement | null;
   dock: HTMLDivElement | null;
   playbackButton?: Ref<HTMLButtonElement>;
-  update: (clip: Clip) => void;
+  videoJobs: VideoJobs;
   insert: (draft: Draft) => void;
 };
 
@@ -269,47 +274,32 @@ export function VideoReceiptNotice() {
 }
 
 export function VideoNode(props: Props) {
-  const { clip, update, dock } = props;
-  const [retry, setRetry] = useState(0);
-  const [failure, setFailure] = useState("");
-  const latest = useRef(update);
-  useEffect(() => {
-    latest.current = update;
-  }, [update]);
+  const { clip, dock, videoJobs } = props;
+  const [nodeHistory, setNodeHistory] = useState<TimelineHistory>();
+  const failure = videoJobs?.errors[clip.id];
   const valid = /^[a-f0-9]{48}$/.test(clip.id);
-  useEffect(() => {
-    if (!valid || !dock || !isPending(clip)) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    let inFlight = false;
-    async function poll() {
-      if (inFlight || signal.aborted) return;
-      inFlight = true;
-      try {
-        const next: Clip = await (await videoRequest("videos/" + clip.id, signal)).json();
-        if (signal.aborted) return;
-        if (next.status !== clip.status) {
-          clearInterval(timer);
-          latest.current(next);
-        }
-      } catch (err) {
-        clearInterval(timer);
-        if (!signal.aborted) setFailure(problem(err));
-      } finally {
-        inFlight = false;
-      }
-    }
-    const timer = setInterval(poll, 1000);
-    return () => {
-      clearInterval(timer);
-      controller.abort();
-    };
-  }, [valid, clip.id, clip.status, dock, retry]);
+  const submitting = videoJobs?.submitting.has(clip.id);
+  const charging = !!submitting || (valid && isPending(clip) && !failure);
+  const finishing = useChargeFinish(charging, clip.status === "completed" ? clip.id : undefined);
+  if (charging || finishing)
+    return (
+      <GenerationCharge
+        label={submitting || clip.status === "queued" ? "视频排队中" : "视频生成中"}
+        progress={clip.progress}
+        finishing={!!finishing}
+      />
+    );
   if (!valid) return <span>视频编号无效</span>;
   if (clip.status === "completed")
-    return <FrameEditor key={clip.id + (props.shared ? "-shared" : "")} {...props} />;
+    return (
+      <FrameEditor
+        key={clip.id + (props.sharedOpen ? "-shared" : "")}
+        {...props}
+        nodeHistory={nodeHistory}
+        onNodeHistory={setNodeHistory}
+      />
+    );
   if (needsReview(clip)) return <Film size={28} />;
-  if (isPending(clip) && !failure) return <VideoProgress queued={clip.status === "queued"} />;
   const label = failure ? "查询中断" : "生成失败";
   const message = failure || videoStatusText(clip);
   return (
@@ -321,16 +311,7 @@ export function VideoNode(props: Props) {
         createPortal(
           <div className="video-status">
             {message}
-            {failure && (
-              <button
-                onClick={() => {
-                  setFailure("");
-                  setRetry((n) => n + 1);
-                }}
-              >
-                重新查询
-              </button>
-            )}
+            {failure && <button onClick={() => videoJobs.retry(clip.id)}>重新查询</button>}
           </div>,
           dock,
         )}
@@ -446,18 +427,23 @@ function FrameEditor({
   insert,
   draft,
   onTimeline,
-  shared,
+  nodeHistory,
+  onNodeHistory,
+  boardTimeline,
+  sharedOpen,
+  onSharedOpen,
   sharedCache,
   sharedHistory,
   onShared,
   timelineExport,
-}: Props) {
+}: Props & { nodeHistory?: TimelineHistory; onNodeHistory: (history: TimelineHistory) => void }) {
   const soundMenu = useId();
   const exportMenu = useId();
   const nodeTimeline = useMemo(
     () => draft.timeline ?? createTimeline(clip, undefined, draft.videoEdits, draft.videoSubtitles),
     [draft.timeline, clip, draft.videoEdits, draft.videoSubtitles],
   );
+  const shared = sharedOpen ? boardTimeline : undefined;
   const timeline = shared ?? nodeTimeline;
   const nodeVideo = nodeTimeline.tracks[0];
   const nodeReady = !!(nodeVideo.sources || (nodeVideo.source ?? nodeVideo.clips[0]).times);
@@ -481,14 +467,12 @@ function FrameEditor({
   const [selectedCueId, setSelectedCueId] = useState<string>();
   const selectedCue = subtitles.find((cue) => cue.id === selectedCueId);
   const nodeBase = "videos/" + clip.id;
-  const [previous, setPrevious] = useState<ReturnType<typeof timelineHistory>>();
-  const history = timelineHistory(timeline, shared ? sharedHistory : previous);
+  const history = timelineHistory(timeline, shared ? sharedHistory : nodeHistory);
   const [timingFailed, setTimingFailed] = useState(false);
   const nodePart = parts.find(
     (part) => part.clip.label === label && part.clip.sourceId === clip.id,
   );
   const [cursor, setIndex] = useState(nodePart?.first ?? 0);
-  const [showNode, setShowNode] = useState(!!shared && !nodePart);
   const index = Math.max(0, Math.min(cursor, frames - 1));
   const [selection, setRange] = useState<Span | null>(null);
   const range = selection && selection.last < frames ? selection : null;
@@ -530,23 +514,18 @@ function FrameEditor({
   const finished = useRef(false);
   const position = preview && times ? Math.min(playhead, frames - 1) : index;
   const playingVolume = gains[frameParts[position]] ?? 1;
-  const showSubtitles = focused && !showNode && !!times && !!subtitles.length;
+  const showSubtitles = focused && !!times && !!subtitles.length;
   const nextCaption = showSubtitles ? subtitles.findIndex((cue) => cue.last >= position) : -1;
   const request = useRef<AbortController | null>(null);
   const localCache = useTimelineCache();
   const cache = shared ? sharedCache : localCache;
   const sourceIndex = sourceFrames[index];
   const replaced = edits?.[sourceIndex];
-  const path = showNode
-    ? nodeBase + "/frames/0"
-    : replaced || !frames
-      ? ""
-      : base + "/frames/" + sourceIndex;
+  const path = replaced || !frames ? "" : base + "/frames/" + sourceIndex;
   const frame = useFocusedFrame(path, focused && !preview);
-  const current = !showNode && changes.has(sourceIndex) ? replaced : frame?.url;
+  const current = changes.has(sourceIndex) ? replaced : frame?.url;
   const picture = focused
-    ? (current ??
-      (showNode || (sourceIndex === 0 && source.sourceId === clip.id) ? poster : undefined))
+    ? (current ?? (sourceIndex === 0 && source.sourceId === clip.id ? poster : undefined))
     : (poster ?? current);
   const disabled = !!progress || restoring;
   const locked = disabled || preview;
@@ -557,11 +536,10 @@ function FrameEditor({
   const splittable = !!times && canSplit(selected, position);
 
   function dispatch(action: TimelineAction, joining?: TimelineData, target?: number) {
-    const stack = joining && !shared ? timelineHistory(joining) : history;
+    const stack = joining ? timelineHistory(joining, sharedHistory) : history;
     const next = dispatchTimeline(stack, action);
     if (next === stack) return;
     const changed = action === "undo" ? next.redo.at(-1) : next.undo.at(-1);
-    setShowNode(false);
     if (selectedCue && (action === "undo" || action === "redo")) {
       const restored = next.current.tracks[2].clips.find((cue) => cue.id === selectedCue.id);
       if (
@@ -591,7 +569,7 @@ function FrameEditor({
     setSubtitleNotice("");
     if (shared || joining) onShared(next);
     else {
-      setPrevious(next);
+      onNodeHistory(next);
       onTimeline(next.current);
     }
     return next.current;
@@ -612,7 +590,8 @@ function FrameEditor({
     const target = event.target;
     if (
       target instanceof HTMLElement &&
-      (target.isContentEditable || target.closest("textarea, select, input:not([type=range])"))
+      (target.isContentEditable ||
+        target.closest("textarea, [role=combobox], [role=listbox], input:not([type=range])"))
     )
       return;
     if (!event.metaKey && !event.ctrlKey) {
@@ -748,7 +727,6 @@ function FrameEditor({
   }, [preview, runIndex, focused]);
 
   function beginPreview() {
-    setShowNode(false);
     finished.current = false;
     setRunIndex(0);
     setPlayhead(range?.first ?? 0);
@@ -807,7 +785,6 @@ function FrameEditor({
   }, [edits]);
 
   function select(n: number, span: Span | null, pick = false) {
-    setShowNode(false);
     setSelectedCueId(undefined);
     if (pick) setSelectedId(parts.find((part) => n >= part.first && n <= part.last)?.clip.id);
     setRunIndex(0);
@@ -884,7 +861,7 @@ function FrameEditor({
   return (
     <>
       <div className="video-stage" data-subtitles={showSubtitles || undefined}>
-        {!frames && !showNode ? (
+        {!frames ? (
           <span>时间轴为空</span>
         ) : preview && dock ? (
           <>
@@ -980,13 +957,26 @@ function FrameEditor({
               disabled={disabled || !nodeReady || !nodeVideo.clips.length}
               title="将该节点的剪辑追加到画布时间轴"
               onClick={() => {
-                const target = shared ?? emptyTimeline(nodeTimeline);
-                dispatch(appendTimeline(target, nodeTimeline, label), target);
+                const target = boardTimeline ?? emptyTimeline(nodeTimeline);
+                if (dispatch(appendTimeline(target, nodeTimeline, label), target) && !shared) {
+                  onSharedOpen(true);
+                }
               }}
             >
               <ListPlus size={16} />
               加入时间轴
             </button>
+            {boardTimeline && (
+              <button
+                type="button"
+                disabled={disabled}
+                aria-pressed={!!shared}
+                onClick={() => onSharedOpen(!shared)}
+              >
+                <Film size={16} />
+                {shared ? "返回" + label : "画布时间轴"}
+              </button>
+            )}
             <a
               href={"/api/mira/" + nodeBase + "/source"}
               download="source.mp4"
@@ -1083,30 +1073,28 @@ function FrameEditor({
                         <strong>
                           导出设置 <small>MP4</small>
                         </strong>
-                        <label>
+                        <label htmlFor={exportMenu + "-resolution"}>
                           分辨率
-                          <select
+                          <Select
+                            id={exportMenu + "-resolution"}
                             aria-label="导出分辨率"
                             value={timelineExport.resolution}
-                            onChange={(e) => timelineExport.setResolution(e.target.value)}
-                          >
-                            <option>720p</option>
-                            <option>1080p</option>
-                          </select>
+                            onChange={timelineExport.setResolution}
+                            options={["720p", "1080p"].map((value) => ({ value, label: value }))}
+                          />
                         </label>
-                        <label>
+                        <label htmlFor={exportMenu + "-fps"}>
                           帧率
-                          <select
+                          <Select
+                            id={exportMenu + "-fps"}
                             aria-label="导出帧率"
                             value={timelineExport.fps}
-                            onChange={(e) => timelineExport.setFps(Number(e.target.value))}
-                          >
-                            {[24, 25, 30, 60].map((rate) => (
-                              <option key={rate} value={rate}>
-                                {rate} fps
-                              </option>
-                            ))}
-                          </select>
+                            onChange={timelineExport.setFps}
+                            options={[24, 25, 30, 60].map((value) => ({
+                              value,
+                              label: value + " fps",
+                            }))}
+                          />
                         </label>
                         {result && (
                           <a href={result} download="edited.mp4" title="下载合成视频">
@@ -1525,10 +1513,12 @@ function ReshootDialog({
   const dialog = useRef<HTMLDialogElement>(null);
   const [catalog, setCatalog] = useState<VideoChoice[]>();
   const [failure, setFailure] = useState("");
-  const [variant, setVariant] = useState("");
-  const routes = catalog?.filter((r) => r.reshoot === "file" || r.reshoot === "url");
-  const route = routes?.find((r) => r.variant === variant) ?? routes?.[0];
   const duration = times && times[range.last + 1] - times[range.first];
+  const { routes, route, selectModel, seconds, resolution, ratio, change, notice } = useVideoChoice(
+    catalog?.filter((r) => r.reshoot === "file" || r.reshoot === "url"),
+    duration || undefined,
+    sourceRatio,
+  );
   const frames =
     range.first === range.last
       ? `第 ${range.first + 1} 帧`
@@ -1550,13 +1540,6 @@ function ReshootDialog({
       });
     return () => ctrl.abort();
   }, []);
-  const ratio = route?.ratios.reduce((best, candidate) => {
-    const distance = (value: string) => {
-      const [w, h] = value.split(":").map(Number);
-      return Math.abs(w / h - sourceRatio);
-    };
-    return distance(candidate) < distance(best) ? candidate : best;
-  });
   return (
     <dialog
       className="clip-dialog reshoot-dialog video-composer"
@@ -1610,41 +1593,44 @@ function ReshootDialog({
               placeholder="描述想改变的动作、运镜或光线…"
               disabled={busy}
             />
-            <select
+            <Select
               aria-label="重拍模型"
               disabled={busy}
               value={route.variant}
-              onChange={(e) => setVariant(e.target.value)}
-            >
-              {routes?.map((r) => (
-                <option value={r.variant} key={r.variant}>
-                  {r.provider} · {r.model}
-                </option>
-              ))}
-            </select>
+              onChange={selectModel}
+              options={routes.map((r) => ({
+                value: r.variant,
+                label: r.provider + " · " + r.model,
+              }))}
+            />
             <div key={route.variant} className="video-options">
-              <select name="resolution" aria-label="重拍分辨率" disabled={busy}>
-                {route.resolutions.map((r) => (
-                  <option key={r}>{r}</option>
-                ))}
-              </select>
-              <select name="ratio" aria-label="重拍画幅" defaultValue={ratio} disabled={busy}>
-                {route.ratios.map((r) => (
-                  <option key={r}>{r}</option>
-                ))}
-              </select>
-              <select
+              <Select
+                name="resolution"
+                aria-label="重拍分辨率"
+                disabled={busy}
+                value={resolution}
+                onChange={(resolution) => change({ resolution })}
+                options={route.resolutions.map((value) => ({ value, label: value }))}
+              />
+              <Select
+                name="ratio"
+                aria-label="重拍画幅"
+                value={ratio}
+                onChange={(ratio) => change({ ratio })}
+                disabled={busy}
+                options={route.ratios.map((value) => ({ value, label: value }))}
+              />
+              <Select
                 name="seconds"
                 aria-label="生成时长"
                 disabled={busy}
-                defaultValue={Math.min(route.max, Math.max(route.min, Math.round(duration || 5)))}
-              >
-                {Array.from({ length: route.max - route.min + 1 }, (_, i) => (
-                  <option value={route.min + i} key={i}>
-                    生成 {route.min + i} 秒
-                  </option>
-                ))}
-              </select>
+                value={seconds}
+                onChange={(seconds) => change({ seconds })}
+                options={route.durations.map((value) => ({
+                  value,
+                  label: "生成 " + value + " 秒",
+                }))}
+              />
               {route.audio && (
                 <label>
                   <input name="audio" type="checkbox" defaultChecked disabled={busy} /> 生成音频
@@ -1652,6 +1638,7 @@ function ReshootDialog({
               )}
               {route.fixed_audio && <small>含音轨</small>}
             </div>
+            {notice && <output className="video-adjustment">{notice}</output>}
             {error && <p role="alert">{error} 请先核对任务记录，避免重复计费。</p>}
             <button className="primary" disabled={busy}>
               {busy ? "正在提交…" : "提交重拍（可能计费）"}

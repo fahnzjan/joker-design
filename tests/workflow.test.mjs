@@ -4,7 +4,9 @@ import {
   appendResult,
   arrangeNodes,
   connect,
+  connectionPath,
   current,
+  draftOrigin,
   frame,
   generationDraft,
   initial,
@@ -13,10 +15,12 @@ import {
   nodeName,
   nodeHeight,
   nodeBounds,
+  nodeSources,
   nodeWidth,
   removeNode,
   removeResult,
   resolvedDraft,
+  resultOrigin,
   updateDraft,
   updateNode,
 } from "../app/workflow.ts";
@@ -59,6 +63,45 @@ test("a linked draft follows selected results until the user replaces its refere
   board = updateDraft(board, 2, { reference: "local" });
   assert.equal(current(board).source, undefined);
   assert.equal(resolvedDraft(board, images).reference, "local");
+});
+
+test("a generated version follows the submitted parent even when both drafts change during the job", () => {
+  let board = appendResult(newBoard(), 1, "v1");
+  board = insertNode(board, initial, 1);
+  const submitted = draftOrigin(board, current(board));
+  board = appendResult(board, 1, "v2");
+  board = updateDraft(board, 2, { prompt: "revision", reference: "replacement", ratio: "3:2" });
+  board = appendResult(board, 2, "child", submitted);
+  board = updateDraft(board, 2, { model: "updated", reference: "", count: 4 });
+  board = JSON.parse(JSON.stringify(board));
+  assert.equal(resolvedDraft(board, images).reference, "");
+  assert.deepEqual(resultOrigin(current(board)), { node: 1, result: "v1" });
+  assert.equal(connect(board, 2, 1), board);
+  const arranged = arrangeNodes(board, 800, 600);
+  assert.ok(current(arranged).x > arranged.nodes[0].x);
+});
+
+test("relinking a legacy result preserves its source per version and cleans up removed nodes", () => {
+  let board = insertNode(newBoard(), initial, 1, "legacy");
+  board = insertNode(board, { ...initial, reference: "third" });
+  board = connect(board, 3, 2);
+  assert.equal(resultOrigin(current(board)).node, 1);
+  assert.equal(resolvedDraft(board, images).reference, "third");
+  board = appendResult(board, 2, "new");
+  assert.equal(resultOrigin(current(board)).node, 3);
+  board = updateDraft(board, 2, { reference: "" });
+  board = appendResult(board, 2, "independent");
+  assert.equal(resultOrigin(current(board)), null);
+  board = connect(board, 1, 2);
+  assert.equal(resultOrigin(current(board)), null);
+  board = updateNode(board, 2, (node) => ({ ...node, output: 1 }));
+  assert.equal(resultOrigin(current(board)).node, 3);
+  board = removeNode(board, 3);
+  assert.equal(resultOrigin(current(board)), null);
+  board = removeResult(board, "new");
+  assert.ok(!("new" in current(board).origins));
+  board = updateNode(board, 2, (node) => ({ ...node, output: 0 }));
+  assert.equal(resultOrigin(current(board)).node, 1);
 });
 
 test("connecting replaces the old reference and prevents self-links, cycles and dangling links", () => {
@@ -150,6 +193,66 @@ test("arranging preserves node content, groups branches and fits a mixed board",
         view.y + node.y * view.zoom >= 0 && view.y + (node.y + nodeHeight) * view.zoom <= height,
       );
     }
+  }
+});
+
+test("arranging uses measured sizes, manual sibling order and the selected world position", () => {
+  let board = newBoard();
+  board = insertNode(board, initial, 1);
+  board = insertNode(board, initial, 1);
+  board = updateNode(board, 3, (n) => ({ ...n, x: 800.25, y: -340.5 }));
+  const measure = (n) => nodeBounds(n, n.id === 1 ? "9:16" : "16:9");
+  const arranged = arrangeNodes(board, 1080, 720, measure);
+  const [parent, lower, upper] = arranged.nodes.map(measure);
+  assert.equal(current(arranged), current(board));
+  assert.ok(upper.y < lower.y);
+  const gap = lower.y - upper.y - upper.height;
+  assert.ok(gap > 40 && gap < 80);
+  assert.ok(upper.x - parent.x - parent.width < 90);
+  assert.ok(Math.abs(parent.y + parent.height / 2 - (upper.y + lower.y + lower.height) / 2) < 1);
+  assert.equal(arrangeNodes(arranged, 1080, 720, measure), arranged);
+});
+
+test("crossed chains follow their parents while preserving the order of branches", () => {
+  let board = newBoard();
+  for (const source of [1, 1, 3, 2]) board = insertNode(board, initial, source);
+  board = updateNode(board, 4, (n) => ({ ...n, y: -400 }));
+  const [, a, b, childB, childA] = arrangeNodes(board, 1200, 700).nodes;
+  assert.ok(a.y < b.y && childA.y < childB.y);
+  assert.equal(a.y, childA.y);
+  assert.equal(b.y, childB.y);
+});
+
+test("both visible sources constrain placement, including an in-flight reference", () => {
+  let board = insertNode(newBoard(), initial, 1, "result");
+  board = insertNode(board, initial, 1);
+  board = insertNode(board, initial, 3);
+  board = connect(board, 3, 2);
+  const result = board.nodes[1];
+  assert.deepEqual(nodeSources(result, result.source), [1, 3]);
+  assert.deepEqual(nodeSources(result, 1), [1]);
+  assert.deepEqual(nodeSources(result, null), [1]);
+  const normal = arrangeNodes(board, 1000, 640);
+  assert.ok(normal.nodes[1].x > normal.nodes[2].x);
+  const pending = arrangeNodes(board, 1000, 640, undefined, (n) => (n.id === 2 ? 4 : n.source));
+  assert.ok(pending.nodes[1].x > pending.nodes[3].x);
+  assert.equal(pending.nodes[1].source, 3);
+  const boxes = pending.nodes.map((n) => nodeBounds(n, "1:1"));
+  const route = connectionPath(boxes[0], boxes[1], boxes);
+  const lane = Number(route.match(/,[-\d.]+ ([-\d.]+) H/)[1]);
+  assert.ok(lane < boxes[2].y - 35 || lane > boxes[2].y + boxes[2].height);
+});
+
+test("dense arrangements retain a readable focus and can fit all without repositioning", () => {
+  const boxes = Array.from({ length: 30 }, (_, i) => nodeBounds({ x: i * 340, y: 0 }, "1:1"));
+  const overview = frame(boxes, 980, 640);
+  assert.ok(overview.zoom < 0.6);
+  for (const box of [boxes[0], boxes[15], boxes[29]]) {
+    const view = frame(boxes, 980, 640, 0, undefined, box);
+    assert.equal(view.zoom, 0.6);
+    assert.ok(view.x + box.x * view.zoom >= 0);
+    assert.ok(view.x + (box.x + box.width) * view.zoom <= 980);
+    assert.ok(view.y + box.y * view.zoom >= 0);
   }
 });
 

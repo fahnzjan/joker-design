@@ -1,5 +1,5 @@
 import { imageAPI } from "./models";
-import { emptyWorkspace, type Workspace } from "./workspace";
+import { defaultBoardTitle, emptyWorkspace, type Workspace } from "./workspace";
 import type { TimelineData } from "./video/timeline-model";
 import type { Board } from "./workflow";
 import type { Artwork } from "./gallery";
@@ -45,7 +45,7 @@ export async function openCache(scope: string) {
           local.items = [
             {
               id: "main",
-              title: board.nodes[0].draft.prompt.trim().slice(0, 18) || "画布 1",
+              title: defaultBoardTitle,
               updatedAt: Date.now(),
               board,
             },

@@ -1,4 +1,5 @@
 import type { TimelineData } from "./timeline-model";
+import type { NumberOptions } from "../models";
 
 export type VideoChoice = {
   reshoot?: "file" | "url" | "needs_url";
@@ -6,10 +7,16 @@ export type VideoChoice = {
   model: string;
   provider: string;
   variant: string;
-  min: number;
-  max: number;
+  durations?: NumberOptions;
+  min?: number;
+  max?: number;
   resolutions: string[];
-  ratios: string[];
+  aspectRatios?: string[];
+  ratios?: string[];
+  defaultSeconds?: number;
+  defaultResolution?: string;
+  defaultRatio?: string;
+  estimatedCredits?: number;
   audio: boolean;
   fixed_audio?: boolean;
 };
@@ -23,6 +30,7 @@ type VideoReceipt = {
 
 export type Clip = {
   receipt?: VideoReceipt;
+  progress?: number;
   ratio?: string;
   id: string;
   name: string;
@@ -34,9 +42,10 @@ export type Clip = {
 };
 
 export function videoIntent(route: VideoChoice, form: FormData) {
+  const prompt = form.get("prompt");
   return {
     variant: route.variant,
-    prompt: String(form.get("prompt") || "").trim(),
+    prompt: typeof prompt === "string" ? prompt.trim() : "",
     ratio: form.get("ratio"),
     resolution: form.get("resolution"),
     seconds: Number(form.get("seconds")),
@@ -67,7 +76,7 @@ export function videoStatusText(clip: Clip) {
   if (clip.status === "failed") return reason || "视频生成失败，请核对商家记录。";
   const fallback =
     clip.status === "submitting"
-      ? "尚未确认提交结果，请稍后刷新首页视频列表"
+      ? "尚未确认提交结果，请稍后在画布的「添加视频」中刷新视频列表"
       : "历史记录无可用回执，无法确定是否受理";
   return (reason || fallback) + "。请先核对商家任务与账单，勿重复提交。";
 }
@@ -129,7 +138,10 @@ export async function videoRequest(path: string, signal?: AbortSignal, body?: Bo
   }
   if (!response.ok) {
     const data = await response.json().catch(() => null);
-    throw new Error(data?.error?.message || "视频服务不可用，请检查本地服务版本和登录状态。");
+    throw Object.assign(
+      new Error(data?.error?.message || "视频服务不可用，请检查本地服务版本和登录状态。"),
+      { status: response.status },
+    );
   }
   return response;
 }

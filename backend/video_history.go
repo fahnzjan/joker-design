@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"slices"
 	"time"
 )
@@ -87,7 +85,7 @@ func videoGeneration(rec videoRecord, ownerID, name string, updated time.Time) (
 	if slices.Contains(spec.Resolutions, info.Resolution) {
 		row.RequestResolution = info.Resolution
 	}
-	if info.Seconds >= spec.Min && info.Seconds <= spec.Max {
+	if slices.Contains(spec.durationOptions().choices(60), info.Seconds) {
 		row.Seconds = info.Seconds
 	}
 	switch info.Status {
@@ -129,65 +127,27 @@ func videoGeneration(rec videoRecord, ownerID, name string, updated time.Time) (
 }
 
 func (db *store) videoHistory(ctx context.Context, q reader) ([]byte, error) {
-	root := filepath.Join(db.dir, "videos")
-	if db.dir == "" {
-		return []byte("[]"), nil
-	}
-	folders, err := os.ReadDir(root)
-	if os.IsNotExist(err) || err == nil && len(folders) == 0 {
-		return []byte("[]"), nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	rows, err := q.Query(ctx, "SELECT id,name FROM mira_users")
+	rows, err := q.Query(ctx, `SELECT j.user_id,u.name,j.updated_at,j.result - 'parameters'
+ FROM mira_generation_jobs j JOIN mira_users u ON u.id=j.user_id
+ WHERE j.kind='video' AND j.result->>'variant'<>''`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	type owner struct{ id, name string }
-	owners := map[string]owner{}
-	for rows.Next() {
-		var u owner
-		if err = rows.Scan(&u.id, &u.name); err != nil {
-			return nil, err
-		}
-		owners[fingerprint("owner", u.id)] = u
-	}
-	if err = rows.Err(); err != nil {
-		return nil, err
-	}
 	records := []generationRecord{}
-	for _, folder := range folders {
-		u, ok := owners[folder.Name()]
-		if !ok || !folder.IsDir() {
-			continue
-		}
-		base := filepath.Join(root, folder.Name())
-		entries, err := os.ReadDir(base)
-		if err != nil {
+	for rows.Next() {
+		var uid, name string
+		var updated time.Time
+		var rec videoRecord
+		if err := rows.Scan(&uid, &name, &updated, &rec); err != nil {
 			return nil, err
 		}
-		for _, entry := range entries {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			if !entry.IsDir() || !localVideoID.MatchString(entry.Name()) {
-				continue
-			}
-			dir := filepath.Join(base, entry.Name())
-			file, err := os.Lstat(filepath.Join(dir, "job.json"))
-			if err != nil || !file.Mode().IsRegular() || file.Size() > 192<<10 {
-				continue
-			}
-			rec, err := readVideo(dir)
-			if err != nil || rec.Info.ID != entry.Name() {
-				continue
-			}
-			if row, ok := videoGeneration(rec, u.id, u.name, file.ModTime()); ok {
-				records = append(records, row)
-			}
+		if row, ok := videoGeneration(rec, uid, name, updated); ok {
+			records = append(records, row)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return json.Marshal(records)
 }

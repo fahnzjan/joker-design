@@ -8,14 +8,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
 
 func TestVideoReceipt(t *testing.T) {
+	db := fixtureStore(t)
 	spec := videoSpecs[0]
 	body, err := spec.payload(videoInput{Prompt: "sample", Seconds: 5, Resolution: "480p", Ratio: "16:9"})
 	must(t, err)
@@ -76,9 +75,8 @@ func TestVideoReceipt(t *testing.T) {
 			if tc.code == "missing_id" && (!d.HasTaskID || d.HasID || videoSpecs[2].jobID(out) != "opaque") {
 				t.Fatal("provider-specific ID rules")
 			}
-			dir := t.TempDir()
-			must(t, saveVideo(dir, rec))
-			restored, err := readVideo(dir)
+			must(t, db.insertVideo(t.Context(), "u1", rec, videoChoice{}, videoPayload{}))
+			restored, err := db.readVideo(t.Context(), "u1", rec.Info.ID)
 			must(t, err)
 			if *restored.Info.Receipt != *d {
 				t.Fatal("receipt lost on reload")
@@ -171,15 +169,15 @@ func TestVideoHistory(t *testing.T) {
 	if p := query("/admin/generations"); p.Stats.Total != 1 || p.Records[0].ID != "image" {
 		t.Fatal("image-only regression")
 	}
-	s := service{db: db}
 	id := randomID()
 	old := videoRecord{Info: videoInfo{ID: id, Name: "PixStudio · minimax-h3", Status: "unknown", Created: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC).UnixMilli()}, Variant: "opaque"}
-	dir := s.videoDir(u, id)
-	must(t, os.MkdirAll(dir, 0700))
-	must(t, saveVideo(dir, old))
-	path := filepath.Join(dir, "job.json")
-	before, err := os.ReadFile(path)
-	must(t, err)
+	must(t, db.insertVideo(ctx, u.ID, old, videoChoice{}, videoPayload{}))
+	snapshot := func() []byte {
+		var data []byte
+		must(t, db.pool.QueryRow(ctx, "SELECT to_jsonb(j) FROM mira_generation_jobs j WHERE id=$1 AND user_id=$2", id, u.ID).Scan(&data))
+		return data
+	}
+	before := snapshot()
 	for i, status := range []string{"queued", "failed", "completed", "in_progress", "import", "cut"} {
 		rec := old
 		rec.Info.ID = randomID()
@@ -193,9 +191,7 @@ func TestVideoHistory(t *testing.T) {
 			rec.Variant = ""
 			rec.Info.Status = "completed"
 		}
-		dir := s.videoDir(u, rec.Info.ID)
-		must(t, os.MkdirAll(dir, 0700))
-		must(t, saveVideo(dir, rec))
+		must(t, db.insertVideo(ctx, u.ID, rec, videoChoice{}, videoPayload{}))
 	}
 	const list = "/admin/generations?"
 	p := query(list + "kind=video&status=failed&model=minimax-h3&user_id=test-owner&q=" + id)
@@ -225,8 +221,7 @@ func TestVideoHistory(t *testing.T) {
 	if len(p.Recent) != 6 || p.Recent[0].Status != "processing" || p.Stats.Failed != 2 {
 		t.Fatal("overview differs")
 	}
-	after, err := os.ReadFile(path)
-	must(t, err)
+	after := snapshot()
 	if !bytes.Equal(before, after) {
 		t.Fatal("rewrote old jobs")
 	}
@@ -249,6 +244,8 @@ func TestVideoReceiptPollRecovery(t *testing.T) {
 	rec := videoRecord{Info: videoInfo{ID: randomID()}}
 	rec.submitted(spec, videoReply{ID: "fake_job", meta: videoReceipt{HTTP: 201, HasID: true}}, nil, time.Now())
 	initial := *rec.Info.Receipt
+	db := fixtureStore(t)
+	must(t, db.insertVideo(t.Context(), "u1", rec, videoChoice{}, videoPayload{}))
 	dir := t.TempDir()
 	for _, tc := range []struct {
 		http               int
@@ -263,8 +260,8 @@ func TestVideoReceiptPollRecovery(t *testing.T) {
 		var out videoReply
 		err := out.decode(&http.Response{StatusCode: tc.http, Body: io.NopCloser(strings.NewReader(tc.body))})
 		rec.queried(t.Context(), dir, spec, out, err, time.Now(), videoDownloader{})
-		must(t, saveVideo(dir, rec))
-		rec, err = readVideo(dir)
+		must(t, db.saveVideo(t.Context(), "u1", rec))
+		rec, err = db.readVideo(t.Context(), "u1", rec.Info.ID)
 		must(t, err)
 		if *rec.Info.Receipt != initial || rec.UpstreamID != "fake_job" || rec.Info.LastQuery.Code != tc.code || rec.Info.Status != tc.status {
 			t.Fatal("query lost submission or changed recovery state")

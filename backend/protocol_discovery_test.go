@@ -169,8 +169,7 @@ func TestVideoProfileRoundTrip(t *testing.T) {
 	if !strings.Contains(body, "in_progress") || calls != 2 {
 		t.Fatal("old job unavailable or POST repeated")
 	}
-	s := service{db: db}
-	rec, err := readVideo(s.videoDir(user{ID: "u1"}, clip.ID))
+	rec, err := db.readVideo(t.Context(), "u1", clip.ID)
 	must(t, err)
 	if rec.Spec == nil || rec.Spec.resultURL(videoReply{Status: "completed", VideoURL: "saved"}) != "saved" {
 		t.Fatal("lost original protocol")

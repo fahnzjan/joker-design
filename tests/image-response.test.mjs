@@ -139,3 +139,11 @@ test("legacy rows share one quality control and keep distinct mappings", () => {
     ["", "1:1", "2:1"],
   );
 });
+
+test("queued images accept only private workspace image paths", () => {
+  const url = "/api/mira/workspace/assets/" + "f".repeat(64);
+  assert.equal(imageSource({ data: [{ url }] }), url);
+  for (const path of [url + "/extra", url + "?id=1", "/api/mira/admin", "//other.invalid/"]) {
+    assert.throws(() => imageSource({ data: [{ url: path }] }), /未返回图片/);
+  }
+});

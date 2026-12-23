@@ -10,7 +10,7 @@
     <template v-if="video">
       <strong>{{ video.provider }} · #{{ video.listing }}</strong>
       <p>
-        {{ video.min }}–{{ video.max }} 秒 · {{ video.resolutions.join(" / ") }} ·
+        {{ durationLabel(video) }} · {{ video.resolutions.join(" / ") }} ·
         {{ video.ratios.join("、") }}
       </p>
       <p v-if="video.protocol?.reference === 'reference_videos'">
@@ -36,13 +36,14 @@
             @input="model.video_route = video.listing"
           />
         </label>
-        <label
-          >最短秒数<el-input-number v-model="video.min" :min="1" :max="60" :precision="0"
-        /></label>
-        <label
-          >最长秒数<el-input-number v-model="video.max" :min="1" :max="60" :precision="0"
-        /></label>
       </div>
+      <NumberOptionsEditor
+        label="生成时长"
+        unit="秒"
+        :limit="60"
+        :model-value="video.durations ?? { min: video.min, max: video.max, step: 1 }"
+        @update:model-value="setDurations"
+      />
       <label
         >分辨率（区分大小写）<el-input-tag
           v-model="video.resolutions"
@@ -51,6 +52,31 @@
       <label
         >画幅<el-input-tag v-model="video.ratios" placeholder="输入 16:9 后按回车添加"
       /></label>
+      <div class="fields">
+        <label
+          >默认时长
+          <el-select v-model="video.defaultSeconds" clearable placeholder="自动">
+            <el-option
+              v-for="n in supportedSeconds(video)"
+              :key="n"
+              :value="n"
+              :label="n + ' 秒'"
+            />
+          </el-select>
+        </label>
+        <label
+          >默认分辨率
+          <el-select v-model="video.defaultResolution" clearable placeholder="自动">
+            <el-option v-for="value in video.resolutions" :key="value" :value="value" />
+          </el-select>
+        </label>
+        <label
+          >默认画幅
+          <el-select v-model="video.defaultRatio" clearable placeholder="自动">
+            <el-option v-for="value in video.ratios" :key="value" :value="value" />
+          </el-select>
+        </label>
+      </div>
       <div class="fields">
         <label
           >请求格式
@@ -134,7 +160,10 @@
 
 <script setup lang="ts">
 import { computed, ref, toRef } from "vue";
-import type { MiraModel, VideoRoute } from "@/api/mira/index.ts";
+import type { MiraModel, NumberOptions, VideoRoute } from "@/api/mira/index.ts";
+import NumberOptionsEditor from "./NumberOptionsEditor.vue";
+import { supportedSeconds } from "./rule-issues";
+import { durationLabel } from "./inventory";
 
 const props = defineProps<{
   model: MiraModel;
@@ -146,6 +175,20 @@ const props = defineProps<{
 const model = toRef(props, "model");
 const video = computed(() => model.value.video_profile);
 const editing = ref(false);
+
+function setDurations(value: NumberOptions) {
+  const v = video.value;
+  if (!v) return;
+  v.durations = value;
+  if (Array.isArray(value)) {
+    if (!value.length) return;
+    v.min = Math.min(...value);
+    v.max = Math.max(...value);
+  } else {
+    v.min = value.min;
+    v.max = value.max;
+  }
+}
 
 function start(route?: VideoRoute) {
   const v: VideoRoute = route

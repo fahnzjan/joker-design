@@ -46,18 +46,20 @@ export const initial: Draft = {
 };
 
 export type Point = { x: number; y: number };
+export type ImageOrigin = { node: number; result?: string };
 export type PictureNode = Point & {
   id: number;
   // Older saved boards used the internal ID as their display number.
   number?: number;
   draft: Draft;
+  // source is the next draft's input. Each generated version owns its ancestry.
   source?: number;
+  origins?: Record<string, ImageOrigin | null>;
   results: string[];
   output: number;
 };
 // Node IDs start at 1. An empty board has active = 0 and keeps its next ID.
 export type Board = { nodes: PictureNode[]; active: number; next: number; timeline?: TimelineData };
-export type Job = { node: number; completed: number; total: number };
 export const nodeWidth = 248;
 export const nodeHeight = 254;
 
@@ -94,11 +96,35 @@ export function updateNode(
   return { ...board, nodes: board.nodes.map((node) => (node.id === id ? update(node) : node)) };
 }
 
+export function draftOrigin(board: Board, node: PictureNode): ImageOrigin | null {
+  const parent = board.nodes.find((item) => item.id === node.source);
+  return parent ? { node: parent.id, result: parent.results[parent.output] } : null;
+}
+
+export function resultOrigin(node: PictureNode): ImageOrigin | null {
+  const id = node.results[node.output];
+  if (!id) return null;
+  if (node.origins) return node.origins[id] ?? null;
+  // Legacy boards stored just one link and no upstream version.
+  return node.source ? { node: node.source } : null;
+}
+
+function originsOf(node: PictureNode): Record<string, ImageOrigin | null> {
+  return (
+    node.origins ??
+    Object.fromEntries(node.results.map((id) => [id, node.source ? { node: node.source } : null]))
+  );
+}
+
+function withSource(node: PictureNode, source?: number): PictureNode {
+  if (source === node.source) return node;
+  return { ...node, source, origins: node.results.length ? originsOf(node) : undefined };
+}
+
 export function updateDraft(board: Board, id: number, patch: Partial<Draft>): Board {
   return updateNode(board, id, (node) => ({
-    ...node,
+    ...(patch.reference === undefined ? node : withSource(node)),
     draft: { ...node.draft, ...patch },
-    source: patch.reference === undefined ? node.source : undefined,
   }));
 }
 
@@ -168,12 +194,18 @@ export function connect(board: Board, source: number, target: number): Board {
   const byId = new Map(board.nodes.map((node) => [node.id, node]));
   if (!byId.has(source) || !byId.has(target)) return board;
   if (byId.get(source)?.draft.video || byId.get(target)?.draft.video) return board;
-  for (let node = byId.get(source); node; node = node.source ? byId.get(node.source) : undefined) {
-    if (node.id === target) return board;
+  // A version switch can bring an earlier parent back into view.
+  const ancestors = new Set([source]);
+  for (const id of ancestors) {
+    if (id === target) return board;
+    const node = byId.get(id);
+    if (node?.source) ancestors.add(node.source);
+    for (const origin of Object.values(node?.origins ?? {})) {
+      if (origin) ancestors.add(origin.node);
+    }
   }
   return updateNode({ ...board, active: target }, target, (node) => ({
-    ...node,
-    source,
+    ...withSource(node, source),
     draft: { ...node.draft, reference: "" },
   }));
 }
@@ -181,7 +213,16 @@ export function connect(board: Board, source: number, target: number): Board {
 export function removeNode(board: Board, id: number): Board {
   const nodes = board.nodes
     .filter((node) => node.id !== id)
-    .map((node) => (node.source === id ? { ...node, source: undefined } : node));
+    .map((node) => {
+      const next = node.source === id ? { ...node, source: undefined } : node;
+      if (!node.origins || !Object.values(node.origins).some((origin) => origin?.node === id))
+        return next;
+      const origins = { ...node.origins };
+      for (const key of Object.keys(origins)) {
+        if (origins[key]?.node === id) origins[key] = null;
+      }
+      return { ...next, origins };
+    });
   return {
     ...board,
     nodes,
@@ -189,9 +230,18 @@ export function removeNode(board: Board, id: number): Board {
   };
 }
 
-export function appendResult(board: Board, id: number, imageId: string): Board {
+export function appendResult(
+  board: Board,
+  id: number,
+  imageId: string,
+  origin?: ImageOrigin | null,
+): Board {
   return updateNode(board, id, (node) => ({
     ...node,
+    origins: {
+      ...originsOf(node),
+      [imageId]: origin === undefined ? draftOrigin(board, node) : origin,
+    },
     results: [...node.results, imageId],
     output: node.results.length,
   }));
@@ -201,73 +251,236 @@ export function removeResult(board: Board, imageId: string): Board {
   return {
     ...board,
     nodes: board.nodes.map((node) => {
+      if (!node.results.includes(imageId)) return node;
+      const origins = { ...originsOf(node) };
+      delete origins[imageId];
       const results = node.results.filter((id) => id !== imageId);
       const chosen = results.indexOf(node.results[node.output]);
-      return { ...node, results, output: chosen < 0 ? Math.max(0, results.length - 1) : chosen };
+      return {
+        ...node,
+        results,
+        origins,
+        output: chosen < 0 ? Math.max(0, results.length - 1) : chosen,
+      };
     }),
   };
 }
 
 export type Bounds = Point & { width: number; height: number };
 
-// Keep each reference tree together. Siblings occupy separate rows and
-// their parent sits halfway down the space reserved for the whole branch.
-export function arrangeNodes(board: Board, width: number, height: number): Board {
+// The renderer and layout must use the same edges, including a submitted job's
+// frozen input and a different historical source for the displayed version.
+export function nodeSources(node: PictureNode, input: number | null | undefined) {
+  const origin = resultOrigin(node)?.node;
+  const ids = origin ? [origin] : [];
+  if (input && input !== origin) ids.push(input);
+  return ids;
+}
+
+// A second input can skip a column. Carry that wire through the nearest
+// clear horizontal gap, leaving room for the title above each card.
+export function connectionPath(from: Bounds, to: Bounds, obstacles?: Iterable<Bounds>) {
+  const x = from.x + from.width;
+  const y = from.y + from.height / 2;
+  const end = to.y + to.height / 2;
+  const bend = Math.max(40, Math.abs(to.x - x) * 0.5);
+  const between =
+    obstacles && to.x - x > columnGap * 2
+      ? Array.from(obstacles).filter((b) => b.x >= x + 24 && b.x + b.width <= to.x - 24)
+      : [];
+  if (between.some((b) => b.y - 40 < Math.max(y, end) && b.y + b.height + 14 > Math.min(y, end))) {
+    const left = Math.min(...between.map((b) => b.x)) - 8;
+    const right = Math.max(...between.map((b) => b.x + b.width)) + 8;
+    const middle = (y + end) / 2;
+    let above = middle,
+      below = middle;
+    for (const b of between.sort((a, b) => b.y - a.y)) {
+      if (b.y - 40 < above && b.y + b.height + 14 > above) above = b.y - 40;
+    }
+    for (const b of between.reverse()) {
+      if (b.y - 40 < below && b.y + b.height + 14 > below) below = b.y + b.height + 14;
+    }
+    const lane = middle - above < below - middle ? above : below;
+    const a = (left + x) / 2,
+      b = (right + to.x) / 2;
+    return `M${x} ${y} C${a} ${y},${a} ${lane},${left} ${lane} H${right} C${b} ${lane},${b} ${end},${to.x} ${end}`;
+  }
+  return `M${x} ${y} C${x + bend} ${y},${to.x - bend} ${end},${to.x} ${end}`;
+}
+
+const columnGap = 84;
+const rowGap = 62; // Includes the title above each image or video.
+type LayoutNode = Bounds & {
+  node: PictureNode;
+  parents: LayoutNode[];
+  children: LayoutNode[];
+  pending: number;
+  depth: number;
+};
+
+// Assign each node to the first column after ALL its inputs. Pack columns
+// independently so two unequal branches can share the same vertical space.
+function layoutGroup(items: LayoutNode[]) {
+  const queue = items.filter((item) => !item.parents.length);
+  const layers: LayoutNode[][] = [];
+  for (const item of queue) {
+    (layers[item.depth] ??= []).push(item);
+    for (const child of item.children) {
+      child.depth = Math.max(child.depth, item.depth + 1);
+      if (--child.pending === 0) queue.push(child);
+    }
+  }
+  if (queue.length !== items.length) return; // Invalid cyclic board, keep its positions.
+  const height = Math.max(
+    ...layers.map((layer) => layer.reduce((sum, n) => sum + n.height + rowGap, -rowGap)),
+  );
+  let width = 0;
+  for (const layer of layers) {
+    // Order branches by their upstream centers. Preserve hand-placed sibling order.
+    for (const n of layer) {
+      n.y = n.parents.length ? n.parents.reduce((sum, p) => sum + p.y, 0) / n.parents.length : 0;
+    }
+    layer.sort((a, b) => a.y - b.y || a.node.y - b.node.y || a.node.x - b.node.x);
+    const widest = Math.max(...layer.map((n) => n.width));
+    let top = 0;
+    for (const n of layer) {
+      n.x = width + widest / 2;
+      n.y = top + n.height / 2;
+      top += n.height + rowGap;
+    }
+    for (const n of layer) n.y += (height - top + rowGap) / 2;
+    width += widest + columnGap;
+  }
+  // Center parents over their children. In the forward pass only straighten
+  // unbranched chains, so siblings don't all snap to their parent's height.
+  function align(layer: LayoutNode[], direction: "parents" | "children") {
+    let top = 0;
+    for (const n of layer) {
+      const neighbors = n[direction]
+        .filter((other) => direction === "children" || other.children.length === 1)
+        .map((other) => other.y);
+      const target = neighbors.length ? (Math.min(...neighbors) + Math.max(...neighbors)) / 2 : n.y;
+      n.y = Math.max(top + n.height / 2, target);
+      top = n.y + n.height / 2 + rowGap;
+    }
+    let bottom = height;
+    for (let i = layer.length - 1; i >= 0; i--) {
+      const n = layer[i];
+      n.y = Math.min(n.y, bottom - n.height / 2);
+      bottom = n.y - n.height / 2 - rowGap;
+    }
+  }
+  for (const layer of layers) align(layer, "parents");
+  for (let i = layers.length - 2; i >= 0; i--) align(layers[i], "children");
+  return {
+    items,
+    width: width - columnGap,
+    height,
+    left: Math.min(...items.map((n) => n.node.x - n.width / 2)),
+    top: Math.min(...items.map((n) => n.node.y - n.height / 2)),
+  };
+}
+
+export function arrangeNodes(
+  board: Board,
+  width: number,
+  height: number,
+  bounds: (node: PictureNode) => Bounds = (node) => nodeBounds(node, node.draft.ratio),
+  input: (node: PictureNode) => number | null | undefined = (node) => node.source,
+): Board {
   if (!board.nodes.length) return board;
-  const groups = board.nodes.map((node) => ({
-    node,
-    columns: 1,
-    rows: 1,
-    x: 0,
-    y: 0,
-  }));
-  type Group = (typeof groups)[number];
-  const children = new Map(groups.map((g) => [g.node.id, [] as Group[]]));
-  const roots = groups.filter((g) => {
-    const siblings = g.node.source && children.get(g.node.source);
-    if (!siblings) return true;
-    siblings.push(g);
-    return false;
+  const nodes = new Map<number, LayoutNode>();
+  for (const node of board.nodes) {
+    const box = bounds(node);
+    nodes.set(node.id, {
+      node,
+      width: Math.ceil(box.width),
+      height: Math.ceil(box.height),
+      x: 0,
+      y: 0,
+      parents: [],
+      children: [],
+      pending: 0,
+      depth: 0,
+    });
+  }
+  for (const item of nodes.values()) {
+    for (const id of nodeSources(item.node, input(item.node))) {
+      const parent = nodes.get(id);
+      if (!parent) continue;
+      parent.children.push(item);
+      item.parents.push(parent);
+      item.pending++;
+    }
+  }
+  const remaining = new Set(nodes.values());
+  const groups = [];
+  for (const first of remaining) {
+    const items = [first];
+    remaining.delete(first);
+    for (const item of items) {
+      for (const other of [...item.parents, ...item.children]) {
+        if (remaining.delete(other)) items.push(other);
+      }
+    }
+    const group = layoutGroup(items);
+    if (!group) return board;
+    groups.push(group);
+  }
+  // Read the previous layout in rows, tolerating small differences in height.
+  groups.sort((a, b) => a.top - b.top);
+  const ordered: typeof groups = [];
+  for (let i = 0; i < groups.length;) {
+    let end = i + 1;
+    while (end < groups.length && groups[end].top - groups[i].top < rowGap) end++;
+    ordered.push(...groups.slice(i, end).sort((a, b) => a.left - b.left));
+    i = end;
+  }
+  // Try nearby wrap widths and choose the one with the largest fitted preview.
+  const area = ordered.reduce((sum, g) => sum + (g.width + columnGap) * (g.height + rowGap), 0);
+  const { availableWidth, availableHeight } = frameSpace(width, height);
+  const ideal = Math.sqrt((area * availableWidth) / availableHeight);
+  const widest = Math.max(...ordered.map((g) => g.width));
+  function pack(limit: number) {
+    let x = 0,
+      y = 0,
+      right = 0,
+      bottom = 0;
+    const offsets = ordered.map((g) => {
+      if (x && x + g.width > limit) {
+        x = 0;
+        y = bottom + rowGap;
+      }
+      const point = { x, y };
+      right = Math.max(right, x + g.width);
+      bottom = Math.max(bottom, y + g.height);
+      x += g.width + columnGap;
+      return point;
+    });
+    return { offsets, zoom: Math.min(availableWidth / right, availableHeight / bottom) };
+  }
+  let best = pack(widest);
+  for (const factor of [0.8, 1, 1.2, 1.4]) {
+    const candidate = pack(Math.max(widest, ideal * factor));
+    if (candidate.zoom > best.zoom) best = candidate;
+  }
+  ordered.forEach((g, i) => {
+    for (const n of g.items) {
+      n.x = Math.round(n.x + best.offsets[i].x);
+      n.y = Math.round(n.y + best.offsets[i].y);
+    }
   });
-  function measure(group: Group) {
-    const branch = children.get(group.node.id)!;
-    if (!branch.length) return;
-    group.rows = 0;
-    for (const child of branch) {
-      measure(child);
-      group.columns = Math.max(group.columns, child.columns + 1);
-      group.rows += child.rows;
-    }
-  }
-  const dx = nodeWidth + 94,
-    dy = nodeHeight + 76;
-  function place(group: Group, col: number, row: number) {
-    group.x = col * dx;
-    group.y = (row + (group.rows - 1) / 2) * dy;
-    for (const child of children.get(group.node.id)!) {
-      place(child, col + 1, row);
-      row += child.rows;
-    }
-  }
-  roots.forEach(measure);
-  const cells = roots.reduce((sum, g) => sum + g.columns * g.rows, 0);
-  const aspect = Math.max(1, width - 100) / Math.max(1, height - 100);
-  const ideal = Math.sqrt((cells * aspect * dy) / dx);
-  const columns = Math.max(1, aspect > 1 ? Math.ceil(ideal) : Math.round(ideal));
-  let col = 0,
-    row = 0,
-    rowHeight = 0;
-  for (const group of roots) {
-    if (col && col + group.columns > columns) {
-      row += rowHeight;
-      col = rowHeight = 0;
-    }
-    place(group, col, row);
-    col += group.columns;
-    rowHeight = Math.max(rowHeight, group.rows);
-  }
-  if (groups.every(({ node, x, y }) => node.x === x && node.y === y)) return board;
-  return { ...board, nodes: groups.map(({ node, x, y }) => ({ ...node, x, y })) };
+  // Saved positions use a fixed-size box. Anchor the active center in world space.
+  const anchor = nodes.get(board.active) ?? nodes.get(board.nodes[0].id)!;
+  const dx = anchor.node.x - anchor.x,
+    dy = anchor.node.y - anchor.y;
+  const arranged = board.nodes.map((node) => {
+    const item = nodes.get(node.id)!;
+    const x = item.x + dx,
+      y = item.y + dy;
+    return x === node.x && y === node.y ? node : { ...node, x, y };
+  });
+  return arranged.every((n, i) => n === board.nodes[i]) ? board : { ...board, nodes: arranged };
 }
 
 // Keep saved positions in the original coordinate system, even as the output
@@ -285,31 +498,48 @@ export function nodeBounds(node: Point, ratio: string): Bounds {
   };
 }
 
+function frameSpace(width: number, height: number, editor: number | { dock: number } = 0) {
+  const above = editor ? 86 : 40;
+  // The stage shifts by half the revealed dock height. Only an explicit fit
+  // needs to reserve the full dock height when choosing a zoom level.
+  const below = typeof editor === "object" ? 66 : editor ? editor + 72 : 56;
+  return {
+    above,
+    availableWidth: Math.max(1, width - (width < 560 ? 70 : 108)),
+    availableHeight: Math.max(1, height - above - below),
+  };
+}
+
 export function frame(
   nodes: (Point & Partial<Bounds>)[],
   width: number,
   height: number,
   editor: number | { dock: number } = 0,
   fixedZoom?: number,
+  focus?: Bounds,
 ) {
   if (!nodes.length) return { x: 0, y: 0, zoom: 1 };
   const left = Math.min(...nodes.map((n) => n.x));
   const top = Math.min(...nodes.map((n) => n.y));
   const right = Math.max(...nodes.map((n) => n.x + (n.width ?? nodeWidth)));
   const bottom = Math.max(...nodes.map((n) => n.y + (n.height ?? nodeHeight)));
-  const above = editor ? 86 : 40;
-  // The stage shifts by half the revealed dock height. Only an explicit fit
-  // needs to reserve the full dock height when choosing a zoom level.
-  const below = typeof editor === "object" ? 66 : editor ? editor + 72 : 56;
-  const available = Math.max(1, height - above - below);
+  const { above, availableWidth, availableHeight: available } = frameSpace(width, height, editor);
   const fitHeight = typeof editor === "object" ? Math.max(1, available - editor.dock) : available;
   const zoom =
-    fixedZoom ??
-    Math.min(
-      1.8,
-      Math.max(1, width - (width < 560 ? 70 : 108)) / (right - left),
-      fitHeight / (bottom - top),
-    );
+    fixedZoom ?? Math.min(1.8, availableWidth / (right - left), fitHeight / (bottom - top));
+  // On dense boards keep the selection readable without scrolling past either edge.
+  if (focus && zoom < 0.6) {
+    const scale = Math.min(0.6, availableWidth / focus.width, fitHeight / focus.height);
+    const center = (start: number, end: number, target: number, space: number) => {
+      const half = Math.min((end - start) / 2, space / (2 * scale));
+      return Math.min(end - half, Math.max(start + half, target)) * scale;
+    };
+    return {
+      x: width / 2 - center(left, right, focus.x + focus.width / 2, availableWidth),
+      y: above + available / 2 - center(top, bottom, focus.y + focus.height / 2, fitHeight),
+      zoom: scale,
+    };
+  }
   return {
     x: (width - (right + left) * zoom) / 2,
     y: above + (available - (bottom + top) * zoom) / 2,

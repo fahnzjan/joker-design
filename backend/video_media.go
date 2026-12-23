@@ -197,9 +197,12 @@ func (s *service) importVideo(w http.ResponseWriter, r *http.Request, u user) {
 		fail(w, 500, "无法创建视频目录。")
 		return
 	}
-	if storeVideo(r.Context(), dir, r.Body, &info) != nil || saveVideo(dir, videoRecord{Info: info}) != nil {
+	if storeVideo(r.Context(), dir, r.Body, &info) != nil {
 		os.RemoveAll(dir)
 		fail(w, 400, "导入失败。请检查 FFmpeg、格式及限制（MP4、128 MiB、60 秒、3600 帧以内，宽高为偶数）。")
+		return
+	}
+	if dbFailed(w, s.db.insertClip(r.Context(), u.ID, info)) {
 		return
 	}
 	respond(w, info)
@@ -253,18 +256,40 @@ func exportVideo(ctx context.Context, source, tmp string, info videoInfo, indice
 
 func (s *service) videoMedia(w http.ResponseWriter, r *http.Request, u user) {
 	dir := s.videoDir(u, r.PathValue("id"))
-	rec, err := readVideo(dir)
-	if err != nil || rec.Info.Status != "completed" {
+	info, err := s.db.completedVideo(r.Context(), u.ID, r.PathValue("id"))
+	if err != nil || info.Status != "completed" {
 		http.NotFound(w, r)
 		return
 	}
 	file := filepath.Join(dir, "source.mp4")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/subtitles") {
-		generateSubtitles(w, r, dir)
+	if sheet := r.PathValue("sheet"); sheet != "" {
+		page, ok := parseFrame(sheet, (info.Frames+sheetSize-1)/sheetSize)
+		if !ok {
+			fail(w, 400, "缩略图超出范围。")
+			return
+		}
+		if s.db.mirror != nil {
+			path := filepath.Join(dir, "thumbnails", fmt.Sprintf("%04d.jpg", page))
+			if s.db.ensureMedia(r.Context(), path) != nil {
+				_ = s.db.ensureMedia(r.Context(), file)
+			}
+		}
+		src, err := sheetFile(r.Context(), dir, page, info.Frames)
+		if err != nil {
+			fail(w, 500, "无法生成完整缩略图，请重试。")
+			return
+		}
+		w.Header().Set("Content-Type", "image/jpeg")
+		http.ServeFile(w, r, src)
 		return
 	}
 	if r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/waveform") {
+		if s.db.mirror != nil {
+			if _, err := os.Stat(filepath.Join(dir, "waveform-v1.bin")); err != nil {
+				_ = s.db.ensureMedia(r.Context(), file)
+			}
+		}
 		peaks, err := videoWaveform(r.Context(), dir)
 		if err != nil {
 			fail(w, 422, "无法读取音频波形。")
@@ -274,8 +299,18 @@ func (s *service) videoMedia(w http.ResponseWriter, r *http.Request, u user) {
 		w.Write(peaks)
 		return
 	}
+	if s.db.mirror != nil {
+		if err := s.db.ensureMedia(r.Context(), file); err != nil {
+			http.NotFound(w, r)
+			return
+		}
+	}
+	if r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/subtitles") {
+		generateSubtitles(w, r, dir)
+		return
+	}
 	if r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/timing") {
-		times, err := frameTimes(r.Context(), file, rec.Info)
+		times, err := frameTimes(r.Context(), file, info)
 		if err != nil {
 			fail(w, 422, "无法读取视频时间刻度")
 			return
@@ -283,23 +318,8 @@ func (s *service) videoMedia(w http.ResponseWriter, r *http.Request, u user) {
 		respond(w, times)
 		return
 	}
-	if sheet := r.PathValue("sheet"); sheet != "" {
-		page, ok := parseFrame(sheet, (rec.Info.Frames+sheetSize-1)/sheetSize)
-		if !ok {
-			fail(w, 400, "缩略图超出范围。")
-			return
-		}
-		src, err := sheetFile(r.Context(), dir, page, rec.Info.Frames)
-		if err != nil {
-			fail(w, 500, "无法生成完整缩略图，请重试。")
-			return
-		}
-		w.Header().Set("Content-Type", "image/jpeg")
-		http.ServeFile(w, r, src)
-		return
-	}
 	if name := r.PathValue("frame"); name != "" {
-		n, ok := parseFrame(name, rec.Info.Frames)
+		n, ok := parseFrame(name, info.Frames)
 		if !ok {
 			fail(w, 400, "帧号超出范围。")
 			return
@@ -348,7 +368,7 @@ func (s *service) videoMedia(w http.ResponseWriter, r *http.Request, u user) {
 			}
 			if name := part.FormName(); name == "first" || name == "last" {
 				d, err := io.ReadAll(io.LimitReader(part, 5))
-				n, ok := parseFrame(string(d), rec.Info.Frames)
+				n, ok := parseFrame(string(d), info.Frames)
 				if err != nil || !ok || (name == "first" && first != -1) || (name == "last" && last != -1) {
 					fail(w, 400, "选区端点无效。")
 					return
@@ -360,7 +380,7 @@ func (s *service) videoMedia(w http.ResponseWriter, r *http.Request, u user) {
 				}
 				continue
 			}
-			n, ok := parseFrame(part.FormName(), rec.Info.Frames)
+			n, ok := parseFrame(part.FormName(), info.Frames)
 			if !ok || len(indices) >= 16 || slices.Contains(indices, n) || saveReplacement(filepath.Join(tmp, strconv.Itoa(n)+".png"), part) != nil {
 				fail(w, 400, "请提供有效的帧号和 PNG 或 JPEG 图片，每次最多替换 16 帧。")
 				return
@@ -369,7 +389,7 @@ func (s *service) videoMedia(w http.ResponseWriter, r *http.Request, u user) {
 		}
 		switch filepath.Base(r.URL.Path) {
 		case "reshoot":
-			s.reshoot(w, r, u, rec.Info, file, tmp, indices, first, last, intent)
+			s.reshoot(w, r, u, info, file, tmp, indices, first, last, intent)
 			return
 		case "trim", "extract":
 			if first < 0 || last < first {
@@ -377,11 +397,11 @@ func (s *service) videoMedia(w http.ResponseWriter, r *http.Request, u user) {
 				return
 			}
 			if strings.HasSuffix(r.URL.Path, "/extract") {
-				if last-first+1 > zipLimit(rec.Info) {
-					fail(w, 413, fmt.Sprintf("单包最多 %d 帧，请分批下载。", zipLimit(rec.Info)))
+				if last-first+1 > zipLimit(info) {
+					fail(w, 413, fmt.Sprintf("单包最多 %d 帧，请分批下载。", zipLimit(info)))
 					return
 				}
-				out, err := extractZIP(r.Context(), file, tmp, rec.Info, indices, first, last)
+				out, err := extractZIP(r.Context(), file, tmp, info, indices, first, last)
 				if err != nil {
 					fail(w, 500, "抽帧未完整完成，未生成压缩包。")
 					return
@@ -390,20 +410,23 @@ func (s *service) videoMedia(w http.ResponseWriter, r *http.Request, u user) {
 				http.ServeFile(w, r, out)
 				return
 			}
-			out, err := trimVideo(r.Context(), file, tmp, rec.Info, indices, first, last)
+			out, err := trimVideo(r.Context(), file, tmp, info, indices, first, last)
 			if err != nil {
 				fail(w, 500, "裁剪失败，已保留原片。")
 				return
 			}
-			clip := videoInfo{ID: randomID(), Name: fmt.Sprintf("裁剪 · %d–%d 帧", first+1, last+1), Created: time.Now().UnixMilli(), Status: "completed", Width: rec.Info.Width, Height: rec.Info.Height, Frames: last - first + 1}
+			clip := videoInfo{ID: randomID(), Name: fmt.Sprintf("裁剪 · %d–%d 帧", first+1, last+1), Created: time.Now().UnixMilli(), Status: "completed", Width: info.Width, Height: info.Height, Frames: last - first + 1}
 			dst := s.videoDir(u, clip.ID)
 			if os.Mkdir(dst, 0700) != nil {
 				fail(w, 500, "无法保存裁剪结果。")
 				return
 			}
-			if os.Rename(out, filepath.Join(dst, "source.mp4")) != nil || saveVideo(dst, videoRecord{Info: clip}) != nil {
+			if os.Rename(out, filepath.Join(dst, "source.mp4")) != nil {
 				os.RemoveAll(dst)
 				fail(w, 500, "无法保存裁剪结果。")
+				return
+			}
+			if dbFailed(w, s.db.insertClip(r.Context(), u.ID, clip)) {
 				return
 			}
 			makeVideoPoster(r.Context(), dst)
@@ -414,7 +437,7 @@ func (s *service) videoMedia(w http.ResponseWriter, r *http.Request, u user) {
 			fail(w, 400, "请先替换至少一帧。")
 			return
 		}
-		file, err = exportVideo(r.Context(), file, tmp, rec.Info, indices)
+		file, err = exportVideo(r.Context(), file, tmp, info, indices)
 		if err != nil {
 			fail(w, 500, "导出失败，请检查 FFmpeg 或减少替换帧数。")
 			return

@@ -26,7 +26,7 @@ export default function Home() {
   const {
     home,
     activeBoardId,
-    canvas: { images },
+    canvas: { images, videoJobs },
     composer,
     presets,
     ready,
@@ -38,7 +38,7 @@ export default function Home() {
     createNewBoard,
     sortedBoards,
     openBoard,
-    runningBoard,
+    runningBoards,
     deleteBoard,
   } = home;
   return (
@@ -53,6 +53,7 @@ export default function Home() {
             login={login}
             ready={ready}
             onVideo={home.openVideo}
+            videoJobs={videoJobs}
             showLibraryTools={false}
           />
         }
@@ -109,8 +110,8 @@ export default function Home() {
                   title="删除画板"
                   onClick={(event) => {
                     event.stopPropagation();
-                    if (runningBoard === item.id)
-                      return composer.notify("该画布有任务进行中，请先取消");
+                    if (runningBoards.has(item.id))
+                      return composer.notify("该画布有任务正在提交或生成，请稍后再删除");
                     if (window.confirm(`删除画布「${item.title}」？已生成的图片仍保留在作品库中。`))
                       deleteBoard(item.id);
                   }}

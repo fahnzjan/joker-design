@@ -16,8 +16,8 @@ import (
 )
 
 func TestTimelineExport(t *testing.T) {
-	s := service{db: &store{dir: t.TempDir()}, videoSlots: make(chan struct{}, 2)}
-	owner := user{ID: "timeline-owner"}
+	s := service{db: fixtureStore(t), videoSlots: make(chan struct{}, 2)}
+	owner := user{ID: "u1"}
 	var clips []map[string]any
 	var audio []map[string]any
 	sources := map[string]any{}
@@ -33,7 +33,7 @@ func TestTimelineExport(t *testing.T) {
 		_, err := mediaTool(t.Context(), "ffmpeg", append(args, "-c:v", "libx264", path)...)
 		must(t, err)
 		must(t, probeVideo(t.Context(), path, &info))
-		must(t, saveVideo(dir, videoRecord{Info: info}))
+		must(t, s.db.insertClip(t.Context(), owner.ID, info))
 		key := fmt.Sprintf("source-%d", i)
 		url := "/api/mira/videos/" + info.ID + "/source"
 		speed := []float64{2, .5, 1}[i]
@@ -178,12 +178,12 @@ func TestTimelineExport(t *testing.T) {
 }
 
 func TestTimelineExportLimits(t *testing.T) {
-	s := service{db: &store{dir: t.TempDir()}}
-	owner := user{ID: "owner"}
+	s := service{db: fixtureStore(t)}
+	owner := user{ID: "u1"}
 	info := videoInfo{ID: randomID(), Status: "completed", Frames: 90}
 	dir := s.videoDir(owner, info.ID)
 	must(t, os.MkdirAll(dir, 0700))
-	must(t, saveVideo(dir, videoRecord{Info: info}))
+	must(t, s.db.insertClip(t.Context(), owner.ID, info))
 	clip := exportClip{exportSource: exportSource{SourceID: info.ID, SourceURL: "/api/mira/videos/" + info.ID + "/source"}, TrimOut: 60, Duration: 60}
 	req := exportRequest{Resolution: "1080p", FPS: 24}
 	check := func(count int, message string) {
@@ -194,7 +194,7 @@ func TestTimelineExportLimits(t *testing.T) {
 			video.Clips = append(video.Clips, clip)
 		}
 		req.Timeline.Tracks = []exportTrack{video}
-		plan, err := s.planExport(owner, req)
+		plan, err := s.planExport(t.Context(), owner, req)
 		if message == "" {
 			if err != nil || plan.width != 1920 || plan.frames != 24*60*count {
 				t.Fatalf("unexpected export plan: %v", err)
@@ -212,7 +212,7 @@ func TestTimelineExportLimits(t *testing.T) {
 			{Type: "video", Clips: []exportClip{clip}},
 			{Type: "audio", Volume: &level, Clips: []exportClip{clip}},
 		}
-		plan, err := s.planExport(owner, req)
+		plan, err := s.planExport(t.Context(), owner, req)
 		if level > 2 {
 			if err == nil {
 				t.Fatal("accepted invalid track volume")

@@ -1,4 +1,10 @@
-import { emptyWorkspace, mergeWorkspace, type Workspace } from "./workspace";
+import {
+  emptyWorkspace,
+  latestBoards,
+  mergeWorkspace,
+  normalizeBoardTitles,
+  type Workspace,
+} from "./workspace";
 import {
   openCache,
   requestWorkspace,
@@ -49,14 +55,16 @@ export function syncWorkspace(
         refresh = false;
         const remote = await requestWorkspace<Snapshot>(user, signal, undefined, saved.revision);
         signal.throwIfAborted();
-        remote.workspace ??= emptyWorkspace;
         if (remote.revision !== saved.revision) {
+          remote.workspace ??= emptyWorkspace;
           data =
             data === saved.workspace
               ? remote.workspace
               : mergeWorkspace(saved.workspace, data, remote.workspace);
           saved = remote;
         }
+        // Keep the original revision so cleanup uses the same conditional save as edits.
+        data = normalizeBoardTitles(latestBoards(data));
         publish(data);
         cache();
       }
@@ -129,8 +137,11 @@ export function syncWorkspace(
         return;
       }
       db = local.db;
-      saved = { revision: local.cache.revision, workspace: local.cache.workspace };
-      data = local.cache.pending ?? saved.workspace;
+      saved = {
+        revision: local.cache.revision,
+        workspace: local.cache.workspace,
+      };
+      data = normalizeBoardTitles(latestBoards(local.cache.pending ?? saved.workspace));
     } catch {
       // IndexedDB is optional for signed-in users.
     }

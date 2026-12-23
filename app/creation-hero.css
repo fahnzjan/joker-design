@@ -621,10 +621,6 @@
   .hero[data-mode="canvas"] .image-panel .prompt-body {
     padding-right: 106px;
   }
-  .hero .toolbar .option:nth-child(n + 3) .menu {
-    right: 0;
-    left: auto;
-  }
   .preset-styles {
     margin-top: 9px;
   }
@@ -651,7 +647,7 @@
   }
   .hero .toolbar {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) max-content 96px;
+    grid-template-columns: minmax(0, 1fr) 96px;
     grid-template-rows: 40px 40px;
     height: 88px;
     gap: 8px;
@@ -672,14 +668,6 @@
   }
   .hero .model .picker svg:last-child {
     display: block;
-  }
-  .hero .toolbar .option:nth-child(3) .menu {
-    right: auto;
-    left: 0;
-  }
-  .hero .combination .menu.model-list {
-    left: 0;
-    transform: none;
   }
   .hero .picker.settings {
     min-width: 40px;
@@ -702,10 +690,6 @@
   }
   .hero .picker {
     padding: 0 7px;
-  }
-  .hero .picker .ratio,
-  .hero .toolbar .option:nth-child(3) .picker svg {
-    display: none;
   }
 }
 @media (hover: none) and (pointer: coarse) {

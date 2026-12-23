@@ -1,16 +1,19 @@
 import { useCallback, useEffect, useRef, useState, type SetStateAction } from "react";
-import { appendResult, initial, newBoard, removeResult, type Board, type Draft } from "./workflow";
+import {
+  appendResult,
+  initial,
+  newBoard,
+  removeResult,
+  type Board,
+  type Draft,
+  type ImageOrigin,
+} from "./workflow";
 
 import type { Artwork } from "./gallery";
-import { emptyWorkspace, type SavedBoard, type Workspace } from "./workspace";
+import { defaultBoardTitle, emptyWorkspace, type SavedBoard, type Workspace } from "./workspace";
+import { applyVideoUpdate } from "./video/video-jobs";
+import type { Clip } from "./video/video-api";
 import { syncWorkspace, type SaveStatus } from "./workspace-sync";
-
-export function boardTitle(draft: Draft, fallback = "未命名画布") {
-  const text = draft.prompt.trim().replace(/\s+/g, " ");
-  if (text) return text.length > 18 ? text.slice(0, 18) + "…" : text;
-  if (draft.reference) return "参考图画布";
-  return fallback;
-}
 
 export function useBoards(scope = "") {
   const [workspace, publish] = useState(emptyWorkspace);
@@ -34,25 +37,38 @@ export function useBoards(scope = "") {
     workspace.items.find((item) => item.id === workspace.currentId) ?? workspace.items[0];
   const board = activeBoard?.board ?? fallback;
 
+  function renameBoard(value: string) {
+    const title = value.trim() || defaultBoardTitle;
+    if (title === (activeBoard?.title ?? defaultBoardTitle)) return;
+    const id = activeBoard?.id ?? crypto.randomUUID();
+    setWorkspace((prev) => {
+      const change = { title, customTitle: true, updatedAt: Date.now() };
+      if (!activeBoard && !prev.items.length) {
+        return { ...prev, currentId: id, items: [{ id, board, ...change }] };
+      }
+      return {
+        ...prev,
+        items: prev.items.map((item) => (item.id === id ? { ...item, ...change } : item)),
+      };
+    });
+    void sync.current?.flush();
+  }
+
   const createBoard = useCallback(
     (draft: Draft = initial, resultId?: string): SavedBoard => {
       const initialBoard = newBoard(draft);
       if (resultId) initialBoard.nodes[0].results = [resultId];
       const entry: SavedBoard = {
         id: crypto.randomUUID(),
-        title: boardTitle(draft),
+        title: defaultBoardTitle,
         updatedAt: Date.now(),
         board: initialBoard,
       };
-      setWorkspace((prev) => {
-        const title = entry.title === "未命名画布" ? `画布 ${prev.items.length + 1}` : entry.title;
-        const item = title === entry.title ? entry : { ...entry, title };
-        return {
-          ...prev,
-          currentId: item.id,
-          items: [item, ...prev.items],
-        };
-      });
+      setWorkspace((prev) => ({
+        ...prev,
+        currentId: entry.id,
+        items: [entry, ...prev.items],
+      }));
       return entry;
     },
     [setWorkspace],
@@ -78,20 +94,22 @@ export function useBoards(scope = "") {
     [setWorkspace],
   );
 
+  const updateVideo = useCallback(
+    (id: string, clip: Clip) => {
+      setWorkspace((prev) => applyVideoUpdate(prev, id, clip));
+    },
+    [setWorkspace],
+  );
+
   const addResult = useCallback(
-    (id: string, nodeId: number, art: Artwork) => {
+    (id: string, nodeId: number, art: Artwork, origin: ImageOrigin | null) => {
       setWorkspace((prev) => ({
         ...prev,
-        history: [art, ...prev.history],
+        history: [art, ...prev.history.filter((item) => item.id !== art.id)],
         items: prev.items.map((item) => {
           if (item.id !== id) return item;
-          const nextBoard = appendResult(item.board, nodeId, art.id);
-          const first = nextBoard.nodes[0];
-          const nextTitle =
-            /^画布 \d+$|^未命名画布$|^参考图画布$/.test(item.title) && first?.draft.prompt.trim()
-              ? boardTitle(first.draft, item.title)
-              : item.title;
-          return { ...item, title: nextTitle, updatedAt: Date.now(), board: nextBoard };
+          const nextBoard = appendResult(item.board, nodeId, art.id, origin);
+          return { ...item, updatedAt: Date.now(), board: nextBoard };
         }),
       }));
     },
@@ -104,27 +122,19 @@ export function useBoards(scope = "") {
         const target = prev.items.find((item) => item.id === prev.currentId) ?? prev.items[0];
         if (!target) {
           const nextBoard = typeof action === "function" ? action(newBoard()) : action;
-          const first = nextBoard.nodes[0];
           const entry: SavedBoard = {
             id: crypto.randomUUID(),
-            title: first ? boardTitle(first.draft, "画布 1") : "画布 1",
+            title: defaultBoardTitle,
             updatedAt: Date.now(),
             board: nextBoard,
           };
           return { ...prev, currentId: entry.id, items: [entry] };
         }
         const nextBoard = typeof action === "function" ? action(target.board) : action;
-        const first = nextBoard.nodes[0];
-        const nextTitle =
-          /^画布 \d+$|^未命名画布$|^参考图画布$/.test(target.title) && first?.draft.prompt.trim()
-            ? boardTitle(first.draft, target.title)
-            : target.title;
         return {
           ...prev,
           items: prev.items.map((item) =>
-            item.id === target.id
-              ? { ...item, title: nextTitle, updatedAt: Date.now(), board: nextBoard }
-              : item,
+            item.id === target.id ? { ...item, updatedAt: Date.now(), board: nextBoard } : item,
           ),
         };
       });
@@ -148,11 +158,13 @@ export function useBoards(scope = "") {
     boards: workspace.items,
     activeBoard,
     board,
+    renameBoard,
     setBoard,
     createBoard,
     selectBoard,
     deleteBoard,
     addResult,
+    updateVideo,
     history: workspace.history,
     favorites: workspace.favorites,
     saveFavorites: (favorites: string[]) => setWorkspace((prev) => ({ ...prev, favorites })),

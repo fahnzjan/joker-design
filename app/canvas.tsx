@@ -20,6 +20,7 @@ import {
   Scan,
   Expand,
   Film,
+  GitBranch,
   ImagePlus,
   Link2,
   LayoutGrid,
@@ -28,10 +29,11 @@ import {
   Plus,
   Search,
   Trash2,
+  Undo2,
   Unlink,
   X,
 } from "lucide-react";
-import { CanvasImage } from "./canvas-image";
+import { ImageNode } from "./canvas-image";
 import { PreviewCache, onScreen, pixelZoom, workspaceImage } from "./image-levels";
 import type { Artwork } from "./gallery";
 import type { TimelineHistory } from "./video/timeline-model";
@@ -42,34 +44,41 @@ import { VideoComposer } from "./video/video-composer";
 import {
   arrangeNodes,
   connect,
+  connectionPath,
   current,
   frame,
   initial,
   insertNode,
   nodeBounds,
   nodeName,
+  nodeSources,
   outputSource,
   removeNode,
+  resultOrigin,
   updateDraft,
   updateNode,
   updateTimeline,
   type Board,
   type Draft,
   type Bounds,
-  type Job,
   type PictureNode,
   type Point,
 } from "./workflow";
 
+import type { VideoJobs } from "./video/use-video-jobs";
+import type { RunningJob } from "./image-jobs";
+
 type Props = {
+  editOnEnter?: boolean;
   activeRatio: string;
   board: Board;
   setBoard: Dispatch<SetStateAction<Board>>;
   images: Map<string, Artwork>;
-  job: Job | null;
+  videoJobs: VideoJobs;
+  jobs: ReadonlyMap<number, RunningJob>;
   errors: Record<number, string>;
   run: () => void;
-  cancel: () => void;
+  cancel: (node: number) => void;
   open: (node: PictureNode) => void;
   notify: (text: string) => void;
   help: () => void;
@@ -175,11 +184,13 @@ function useVideoPosters(board: Board) {
 }
 
 export function Canvas({
+  editOnEnter = false,
   activeRatio,
   board,
   setBoard,
   images,
-  job,
+  videoJobs,
+  jobs = new Map<number, RunningJob>(),
   errors,
   run,
   cancel,
@@ -191,10 +202,11 @@ export function Canvas({
 }: Props) {
   const active = current(board);
   const video = active?.draft.video;
-  const review = video && needsReview(video) ? video : null;
+  const review = video && needsReview(video) && !videoJobs?.submitting.has(video.id) ? video : null;
   const originalVideo = review ?? (video?.status === "failed" ? video : null);
   const useClipPanel = !!video && !originalVideo;
   const posters = useVideoPosters(board);
+  const [timelineNode, setTimelineNode] = useState<number>();
   const [sharedHistory, setSharedHistory] = useState<TimelineHistory>();
   const timelineCache = useTimelineCache();
   const timelineExport = useTimelineExport();
@@ -209,8 +221,16 @@ export function Canvas({
   const [screen, setScreen] = useState({ width: 0, height: 0, dpr: 1 });
   const [previewCache] = useState(() => new PreviewCache());
   const [view, renderView] = useState({ x: 0, y: 0, zoom: 1 });
+  const [layout, setLayout] = useState<{
+    positions: Map<number, { before: Point; after: Point }>;
+    view: typeof view;
+    moved: boolean;
+    dense: boolean;
+    overview: boolean;
+  }>();
   const cancelCenter = useRef<(() => void) | undefined>(undefined);
-  const [editing, setEditing] = useState(true);
+  const [editorOpen, setEditing] = useState<boolean>();
+  const editing = editorOpen ?? editOnEnter;
   const [sizes, setSizes] = useState<
     Record<number, { src: string; width: number; height: number }>
   >({});
@@ -233,6 +253,19 @@ export function Canvas({
   const search = useRef<HTMLInputElement>(null);
   const nodes = board.nodes.map((node) => (moving?.id === node.id ? { ...node, ...moving } : node));
   const byId = new Map(nodes.map((node) => [node.id, node]));
+  function inputSource(node: PictureNode) {
+    const job = jobs.get(node.id);
+    return job?.source === undefined ? node.source : job.source;
+  }
+  function originTitle(node: PictureNode) {
+    const origin = resultOrigin(node);
+    const parent = origin && byId.get(origin.node);
+    if (!parent) return undefined;
+    const version = origin.result ? parent.results.indexOf(origin.result) : -1;
+    const suffix =
+      version >= 0 ? " · 第 " + (version + 1) + " 版" : origin.result ? " · 原版本已删除" : "";
+    return "生成来源 " + nodeName(parent) + suffix;
+  }
   function bounds(node: PictureNode) {
     const clip = node.draft.video;
     if (clip?.width && clip.height) return nodeBounds(node, `${clip.width}:${clip.height}`);
@@ -250,16 +283,26 @@ export function Canvas({
     activeRatio,
     selected ? bounds(selected) : { x: 0, y: 0, width: 0, height: 0 },
   );
-  function displayBounds(node: PictureNode) {
-    return node.id === board.active ? rect : bounds(node);
-  }
+  const displayed = new Map(
+    nodes.map((node) => [node.id, node.id === board.active ? rect : bounds(node)]),
+  );
   const chosenResult = active && images.get(active.results[active.output]);
   const selectedImage = active && outputSource(active, images);
   const center = view.x + (rect.x + rect.width / 2) * view.zoom;
+  // Leave room for the image actions when the selection is close to either edge.
+  const toolbarInset = Math.min(190, screen.width / 2);
+  const toolbarCenter =
+    !video && selectedImage && center >= 0 && center <= screen.width
+      ? Math.max(toolbarInset, Math.min(center, screen.width - toolbarInset))
+      : center;
   const top = view.y + rect.y * view.zoom;
   const bottom = top + rect.height * view.zoom;
   const showing = !!active && editing && !link;
   const dockOpen = showing && useClipPanel;
+  // A composition is an explicit editing session, scoped to the node that opened it.
+  const sharedOpen =
+    dockOpen && video?.status === "completed" && timelineNode === board.active && !!board.timeline;
+  if (timelineNode !== undefined && !sharedOpen) setTimelineNode(undefined);
   const dockMounted = showing || (retainDock && video?.status === "completed");
   const matches = board.nodes.filter(
     (node) =>
@@ -305,16 +348,70 @@ export function Canvas({
     setList(true);
     search.current?.focus();
   }
+  const layoutCurrent =
+    layout &&
+    layout.positions.size === nodes.length &&
+    nodes.every((n) => {
+      const placed = layout.positions.get(n.id)?.after;
+      return placed?.x === n.x && placed.y === n.y;
+    });
+  function layoutSize() {
+    const { clientWidth: width, clientHeight } = stage.current!;
+    // Below this breakpoint the arrangement controls occupy a second row.
+    return { width, height: clientHeight - (width <= 840 ? 48 : 0) };
+  }
   function arrange() {
-    const box = stage.current;
-    if (!box || !board.nodes.length) return;
-    const { clientWidth: width, clientHeight: height } = box;
-    const next = arrangeNodes(board, width, height);
+    if (!stage.current || !board.nodes.length) return;
+    const { width, height } = layoutSize();
+    const next = arrangeNodes(board, width, height, bounds, inputSource);
+    const boxes = next.nodes.map(bounds);
+    const all = frame(boxes, width, height);
+    const selected = current(next);
+    const focus = frame(boxes, width, height, 0, undefined, selected && bounds(selected));
+    const previous = next === board && layoutCurrent ? layout : undefined;
+    const moved = previous?.moved || next !== board;
+    const dense = focus.zoom > all.zoom;
+    setLayout(
+      moved || dense
+        ? {
+            positions:
+              previous?.positions ??
+              new Map(
+                next.nodes.map(({ id, x, y }, i) => [
+                  id,
+                  { before: { x: board.nodes[i].x, y: board.nodes[i].y }, after: { x, y } },
+                ]),
+              ),
+            view: previous?.view ?? view,
+            moved,
+            dense,
+            overview: false,
+          }
+        : undefined,
+    );
     if (next !== board) setBoard(next);
     setList(false);
     setLink(undefined);
     setEditing(false);
-    setView(frame(next.nodes, width, height));
+    setView(focus);
+    focusStage();
+  }
+  function toggleOverview() {
+    if (!layout || !stage.current) return;
+    const { width, height } = layoutSize();
+    const focus = layout.overview && active ? bounds(active) : undefined;
+    setView(frame(nodes.map(bounds), width, height, 0, undefined, focus));
+    setLayout({ ...layout, overview: !layout.overview });
+    focusStage();
+  }
+  function undoArrange() {
+    if (!layout || !layoutCurrent) return;
+    setBoard((prev) => ({
+      ...prev,
+      nodes: prev.nodes.map((n) => ({ ...n, ...layout.positions.get(n.id)?.before })),
+    }));
+    setView(layout.view);
+    setLayout(undefined);
     focusStage();
   }
   function fit(items: PictureNode[]) {
@@ -332,10 +429,8 @@ export function Canvas({
   function zoom(factor: number, pointer?: Point) {
     const box = stage.current!;
     const anchor = pointer ?? { x: box.clientWidth / 2, y: box.clientHeight / 2 };
-    const { maxZoom } = latest.current;
     setView((prev) => {
-      // Switching from a magnified video to an image must not reverse a zoom-in.
-      const limit = Math.max(maxZoom, prev.zoom);
+      const limit = Math.max(30, prev.zoom);
       const scale = Math.max(Math.min(0.1, prev.zoom), Math.min(limit, prev.zoom * factor));
       const ratio = scale / prev.zoom;
       return {
@@ -351,18 +446,9 @@ export function Canvas({
       : undefined;
   const nativeZoom = original ? pixelZoom(original, rect, screen.dpr) : 0;
   const atNative = Math.abs(view.zoom - nativeZoom) < 0.00001;
-  function togglePixels() {
-    if (!active || !nativeZoom) return;
-    if (atNative) return fit([active]);
-    const target = frame([bounds(active)], screen.width, screen.height, 0, nativeZoom);
-    setEditing(false);
-    setView(target);
-    focusStage();
-  }
-  const maxZoom = video ? 3 : 30;
-  const latest = useRef({ board, bounds, maxZoom });
+  const latest = useRef({ board, bounds, showing });
   useLayoutEffect(() => {
-    latest.current = { board, bounds, maxZoom };
+    latest.current = { board, bounds, showing };
   });
   // One distance drives the panel, stage and toolbars. Reverse from the last
   // painted position, and keep the portal alive until it is fully off screen.
@@ -473,9 +559,9 @@ export function Canvas({
       const width = box.clientWidth,
         height = box.clientHeight;
       setScreen({ width, height, dpr: window.devicePixelRatio || 1 });
-      const { board, bounds } = latest.current;
-      const selected = current(board);
-      const space = panelSpace();
+      const { board, bounds, showing } = latest.current;
+      const selected = showing ? current(board) : undefined;
+      const space = showing ? panelSpace() : 0;
       if (selected && typeof space === "object") {
         setView(frame([bounds(selected)], width, height, space));
         return;
@@ -489,6 +575,12 @@ export function Canvas({
     window.addEventListener("resize", density);
     focusStage();
     return () => {
+      // Next can hide the route without unmounting it. Reset transient selection
+      // so the next visit follows its own entry mode, even on the same board.
+      setEditing(undefined);
+      setTimelineNode(undefined);
+      setLink(undefined);
+      setList(false);
       cancelCenter.current?.();
       observer.disconnect();
       window.removeEventListener("resize", density);
@@ -504,7 +596,7 @@ export function Canvas({
     }
   }, [board.active]);
   // Only reveal a fully offscreen job at launch.
-  const runningId = job?.node;
+  const runningId = showing ? jobs.get(board.active)?.node : undefined;
   useLayoutEffect(() => {
     const box = stage.current;
     const { board, bounds } = latest.current;
@@ -541,7 +633,7 @@ export function Canvas({
       }
       if (target.draft.video) return notify("视频节点不接收图片连线，请先抽取图片节点");
       if (!outputSource(source, images)) return notify("该节点还没有可引用的图片");
-      if (job?.node === target.id) return notify("生成中的节点暂时不能更换参考图");
+      if (jobs.has(target.id)) return notify("生成中的节点暂时不能更换参考图");
       const next = connect(board, source.id, target.id);
       if (next === board) return notify("这条连线会形成循环，请选择其他节点");
       if (
@@ -574,6 +666,12 @@ export function Canvas({
     setList(false);
     insertDialog.current?.close();
     focusStage();
+  }
+  function chooseReference(node: PictureNode) {
+    if (node.id !== board.active) setBoard((prev) => ({ ...prev, active: node.id }));
+    setEditing(true);
+    setLink("reference");
+    showList();
   }
   function add(mode: "empty" | "copy" | "child", parent = active) {
     if (!parent) {
@@ -615,22 +713,27 @@ export function Canvas({
       return;
     }
     if (!outputSource(active, images)) return notify("请先上传参考图或生成一张图片，再连线");
-    if (nodes.length === 1) return notify("点击节点右侧的 + 可直接创建下游节点");
+    if (nodes.length === 1) return notify("点击节点上方的「新建下游」即可创建关联节点");
     setLink(active.id);
     setList(false);
     focusStage();
   }
   function remove() {
     if (!active) return;
-    if (job?.node === active.id || nodes.some((n) => n.id === job?.node && n.source === active.id))
+    if (video && videoJobs.submitting.has(video.id)) return notify("正在提交视频，请稍后再删除");
+    if (jobs.has(active.id) || nodes.some((n) => jobs.has(n.id) && inputSource(n) === active.id))
       return notify("请先等待生成结束或取消任务");
-    const hasChildren = board.nodes.some((n) => n.source === active.id);
+    const hasChildren = board.nodes.some(
+      (n) =>
+        n.source === active.id ||
+        Object.values(n.origins ?? {}).some((origin) => origin?.node === active.id),
+    );
     if (
       !window.confirm(
         "删除" +
           nodeName(active) +
           "？" +
-          (hasChildren ? "下游引用会断开。" : "") +
+          (hasChildren ? "下游节点将失去对应的来源连线。" : "") +
           "已生成的作品会保留。",
       )
     )
@@ -648,7 +751,13 @@ export function Canvas({
       if (document.querySelector("dialog[open]") || event.isComposing || event.defaultPrevented)
         return;
       const target = event.target as HTMLElement;
-      const editingField = target.matches("input, textarea, select, [contenteditable=true]");
+      if (
+        target.closest(
+          "[role=listbox], [role=combobox], .parameter-panel, .parameter-trigger[data-popup-open]",
+        )
+      )
+        return;
+      const editingField = target.matches("input, textarea, [contenteditable=true]");
       if (event.key === "Escape") {
         if (document.querySelector(".clip-menu:popover-open")) return;
         if (!list && !link && !editing) return;
@@ -681,7 +790,7 @@ export function Canvas({
           d: () => add("copy"),
           l: startLink,
           enter: () => {
-            if (active && !video && !job && !link) {
+            if (active && !video && !jobs.has(active.id) && !link) {
               setEditing(true);
               run();
             }
@@ -809,7 +918,13 @@ export function Canvas({
         </button>
         <h2>添加视频节点</h2>
         {addingVideo && (
-          <VideoComposer loggedIn ready login={() => {}} onVideo={(draft) => insertMedia(draft)} />
+          <VideoComposer
+            videoJobs={videoJobs}
+            loggedIn
+            ready
+            login={() => {}}
+            onVideo={(draft) => insertMedia(draft)}
+          />
         )}
       </dialog>
       <div className="stage-wrap">
@@ -818,13 +933,13 @@ export function Canvas({
             onClick={arrange}
             disabled={!nodes.length}
             aria-label="整理节点"
-            title="整理节点并显示全部"
+            title="按生成来源和参考关系整理节点"
           >
             <LayoutGrid size={17} />
             <span>整理节点</span>
           </button>
           <button onClick={() => add("empty")} aria-label="添加图片" title="添加图片 Tab">
-            <Plus size={17} />
+            <ImageIcon size={17} />
             <span>添加图片</span>
           </button>
           <button
@@ -841,6 +956,22 @@ export function Canvas({
           <button onClick={help} aria-label="画布帮助" title="画布快捷键">
             <CircleHelp size={17} />
           </button>
+          {layout && layoutCurrent && !editing && !link && (
+            <div className="layout-actions">
+              {layout.moved && (
+                <button onClick={undoArrange}>
+                  <Undo2 size={15} />
+                  撤销整理
+                </button>
+              )}
+              {layout.dense && (
+                <button onClick={toggleOverview}>
+                  <Scan size={15} />
+                  {layout.overview ? "聚焦当前" : "查看全部"}
+                </button>
+              )}
+            </div>
+          )}
         </div>
         <div
           ref={stage}
@@ -870,34 +1001,55 @@ export function Canvas({
               }}
             >
               {nodes.map((n) => {
-                const parent = n.source && byId.get(n.source);
-                if (!parent) return null;
-                const from = displayBounds(parent),
-                  to = displayBounds(n);
-                const x = from.x + from.width,
-                  y = from.y + from.height / 2,
-                  end = to.y + to.height / 2;
-                const bend = Math.max(40, Math.abs(to.x - x) * 0.5);
-                return (
-                  <path
-                    key={n.id}
-                    d={`M${x} ${y} C${x + bend} ${y},${to.x - bend} ${end},${to.x} ${end}`}
-                    stroke={
-                      showing && (active.id === n.id || active.id === n.source)
-                        ? "#a2bbd1"
-                        : "#747881"
-                    }
-                    vectorEffect="non-scaling-stroke"
-                    fill="none"
-                    strokeWidth={2}
-                  />
-                );
+                const origin = resultOrigin(n)?.node;
+                const input = inputSource(n);
+                const sources = nodeSources(n, input);
+                const to = displayed.get(n.id)!;
+                return sources.map((id) => {
+                  const from = displayed.get(id);
+                  if (!from) return null;
+                  const route = connectionPath(
+                    from,
+                    to,
+                    sources.length > 1 ? displayed.values() : undefined,
+                  );
+                  const charging = jobs.has(n.id) && input === id;
+                  const draft = !charging && origin !== id;
+                  return (
+                    <g
+                      key={id}
+                      data-link={charging ? "charging" : draft ? "draft" : "origin"}
+                      fill="none"
+                      className={charging ? "charge-wire" : undefined}
+                    >
+                      <path
+                        d={route}
+                        stroke={
+                          charging
+                            ? "#489caa"
+                            : showing && (active.id === n.id || active.id === id)
+                              ? "#a2bbd1"
+                              : "#747881"
+                        }
+                        strokeDasharray={draft ? "5 5" : undefined}
+                        vectorEffect="non-scaling-stroke"
+                        strokeWidth={2}
+                      />
+                      {charging && (
+                        <>
+                          <path d={route} pathLength={100} className="wire-glow" />
+                          <path d={route} pathLength={100} className="wire-core" />
+                        </>
+                      )}
+                    </g>
+                  );
+                });
               })}
             </svg>
             {nodes.map((n) => {
               const result = images.get(n.results[n.output]);
               const image = outputSource(n, images);
-              const area = displayBounds(n);
+              const area = displayed.get(n.id)!;
               const size = sizes[n.id];
               const zoom = view.zoom;
               const snap = (position: number) => Math.round(position * screen.dpr) / screen.dpr;
@@ -907,10 +1059,12 @@ export function Canvas({
                 width: area.width * zoom,
                 height: area.height * zoom,
               };
-              const running = n.id === job?.node;
+              const job = jobs.get(n.id);
+              const running = !!job;
+              const showingTimeline = sharedOpen && n.id === board.active;
               const upstream = n.source ? byId.get(n.source) : undefined;
               const inherited = upstream && outputSource(upstream, images);
-              const source = image || inherited;
+              const source = image || inherited || "";
               return (
                 <div
                   className={"node" + (editing && board.active === n.id ? " chosen" : "")}
@@ -934,28 +1088,25 @@ export function Canvas({
                   >
                     <strong>
                       {n.draft.video ? <Film size={14} /> : <ImageIcon size={14} />}
-                      {nodeName(n)}
+                      {showingTimeline ? "画布时间轴" : nodeName(n)}
                     </strong>
-                    {!n.draft.video && (
+                    {!n.draft.video && !running && (
                       <span>
-                        {running
-                          ? "生成中 " + job.completed + "/" + job.total
-                          : errors[n.id]
-                            ? "生成失败"
-                            : image && size?.src === image
-                              ? size.width + " × " + size.height
-                              : n.source && !image
-                                ? inherited
-                                  ? "引用 " + nodeName(byId.get(n.source)!)
-                                  : "上游缺少图片"
-                                : (n.id === board.active ? activeRatio : n.draft.ratio) ||
-                                  "比例未知"}
+                        {errors[n.id]
+                          ? "生成失败"
+                          : image && size?.src === image
+                            ? size.width + " × " + size.height
+                            : n.source && !image
+                              ? inherited
+                                ? "引用 " + nodeName(byId.get(n.source)!)
+                                : "上游缺少图片"
+                              : (n.id === board.active ? activeRatio : n.draft.ratio) || "比例未知"}
                       </span>
                     )}
                   </div>
                   <div
                     className={n.draft.video ? "node-body video-body" : "node-body"}
-                    data-timeline={(!!board.timeline && n.id === board.active) || undefined}
+                    data-timeline={showingTimeline || undefined}
                   >
                     {n.draft.video ? (
                       <VideoNode
@@ -964,7 +1115,12 @@ export function Canvas({
                         focused={showing && n.id === active.id}
                         poster={posters.get(n.draft.video.id)}
                         draft={n.draft}
-                        shared={n.id === board.active ? board.timeline : undefined}
+                        boardTimeline={n.id === board.active ? board.timeline : undefined}
+                        sharedOpen={showingTimeline}
+                        onSharedOpen={(open) => {
+                          if (open) timelineCache.current.scroll = undefined;
+                          setTimelineNode(open ? n.id : undefined);
+                        }}
                         sharedHistory={sharedHistory}
                         sharedCache={timelineCache}
                         timelineExport={timelineExport}
@@ -982,23 +1138,15 @@ export function Canvas({
                         tools={showing && n.id === active.id ? videoTools : null}
                         dock={dockMounted && n.id === board.active ? videoDock : null}
                         playbackButton={showing && n.id === active.id ? playbackButton : undefined}
-                        update={(clip) =>
-                          setBoard((prev) =>
-                            updateDraft(prev, n.id, {
-                              video: clip,
-                              ratio:
-                                clip.width && clip.height
-                                  ? clip.width + ":" + clip.height
-                                  : n.draft.ratio,
-                            }),
-                          )
-                        }
+                        videoJobs={videoJobs}
                         insert={(draft) => insertMedia(draft, n.id)}
                       />
-                    ) : source ? (
-                      onScreen(box, screen) && (
-                        <CanvasImage
-                          key={workspaceImage.test(source) ? source : "direct"}
+                    ) : (
+                      <>
+                        <ImageNode
+                          visible={onScreen(box, screen)}
+                          job={job}
+                          result={result?.id}
                           cache={previewCache}
                           box={box}
                           screen={screen}
@@ -1017,28 +1165,25 @@ export function Canvas({
                               );
                           }}
                         />
-                      )
-                    ) : (
-                      <ImagePlus size={26} aria-label="空白图片节点" />
+                        {!source && !running && <ImagePlus size={26} aria-label="空白图片节点" />}
+                      </>
                     )}
                     {!running && image && !result && <small className="node-badge">参考图</small>}
-                    {running && (
-                      <output className="node-running">
-                        <LoaderCircle size={24} className="spin" />
-                        {job.completed < job.total
-                          ? `正在生成第 ${job.completed + 1} 张`
-                          : "正在保存"}
-                        <button onClick={cancel} aria-label={"取消" + nodeName(n) + "任务"}>
-                          取消
-                        </button>
-                      </output>
+                    {job && (
+                      <button
+                        className="node-open"
+                        onClick={() => cancel(n.id)}
+                        aria-label={"取消" + nodeName(n) + "任务"}
+                      >
+                        <X size={17} />
+                      </button>
                     )}
                     {!running && inherited && !image && (
                       <span className="node-placeholder">已引用上游，等待创作</span>
                     )}
                     {!running && result && (
                       <button
-                        className="node-open"
+                        className="node-open node-expand"
                         onClick={() => {
                           setLink(undefined);
                           setEditing(true);
@@ -1075,16 +1220,33 @@ export function Canvas({
                       </div>
                     )}
                   </div>
-                  {n.source && <span className="port" />}
-                  {!n.draft.video && (
-                    <button
-                      className="node-add"
-                      title="引用这张图片创建下游节点"
-                      aria-label={"从" + nodeName(n) + "新建下游节点"}
-                      onClick={() => add("child", n)}
-                    >
-                      <Plus size={17} />
-                    </button>
+                  {(inputSource(n) || resultOrigin(n)) && (
+                    <span
+                      className="port"
+                      title={originTitle(n) ?? "下一次生成的参考图"}
+                      data-charging={(!!job && !!inputSource(n)) || undefined}
+                    />
+                  )}
+                  {!n.draft.video && !link && !pan && !moving && (
+                    <>
+                      <button
+                        className="node-add upstream"
+                        aria-label={"为" + nodeName(n) + "选择上游参考图"}
+                        title="选择画布参考图"
+                        disabled={running}
+                        onClick={() => chooseReference(n)}
+                      >
+                        <Plus size={17} />
+                      </button>
+                      <button
+                        className="node-add downstream"
+                        aria-label={"从" + nodeName(n) + "新建下游节点"}
+                        title="引用这张图片创建下游节点"
+                        onClick={() => add("child", n)}
+                      >
+                        <Plus size={17} />
+                      </button>
+                    </>
                   )}
                 </div>
               );
@@ -1131,7 +1293,7 @@ export function Canvas({
                     <ImageIcon size={18} />
                   )}
                   {nodeName(n)}
-                  {job?.node === n.id && (
+                  {jobs.has(n.id) && (
                     <LoaderCircle className="spin" size={15} aria-label="任务进行中" />
                   )}
                   <span>{n.draft.prompt || "未填写提示词"}</span>
@@ -1162,17 +1324,6 @@ export function Canvas({
           </button>
         )}
         <div className="zoom-bar">
-          {original && (
-            <button
-              className="pixel-zoom"
-              aria-pressed={atNative}
-              title={atNative ? "适应窗口" : "原始像素，一像素对应一个屏幕像素"}
-              aria-label={atNative ? "适应窗口" : "原始像素"}
-              onClick={togglePixels}
-            >
-              {atNative ? "适应" : "1:1"}
-            </button>
-          )}
           <button aria-label="缩小" onClick={() => zoom(0.8)}>
             <Minus size={15} />
           </button>
@@ -1187,7 +1338,7 @@ export function Canvas({
           className={"node-actions" + (video ? " with-video" : "")}
           role="toolbar"
           aria-label="节点操作"
-          style={{ left: center, top: top - (video ? 80 : 74) }}
+          style={{ left: toolbarCenter, top: top - (video ? 80 : 74) }}
         >
           {video ? (
             <div className="video-tools" ref={setVideoTools} />
@@ -1200,6 +1351,16 @@ export function Canvas({
             >
               <Link2 size={16} />
               <span>连线</span>
+            </button>
+          )}
+          {!video && selectedImage && (
+            <button
+              onClick={() => add("child")}
+              aria-label="新建下游节点"
+              title="引用这张图片创建下游节点"
+            >
+              <GitBranch size={16} />
+              <span>新建下游</span>
             </button>
           )}
           <button onClick={() => add("copy")} aria-label="复制节点" title="复制节点参数 ⌘D">
@@ -1268,6 +1429,11 @@ export function Canvas({
                   />
                 </div>
               </div>
+              {originalVideo.status === "failed" && originalVideo.receipt?.code === "submit" && (
+                <p className="node-error" role="alert">
+                  {originalVideo.receipt.message}
+                </p>
+              )}
               {unsaved && (
                 <p className="node-error" role="alert">
                   无法保存画布
@@ -1298,24 +1464,21 @@ export function Canvas({
               </strong>
               <button
                 className="canvas-reference"
-                disabled={job?.node === active.id}
-                onClick={() => {
-                  setLink("reference");
-                  showList();
-                }}
+                disabled={jobs.has(active.id)}
+                onClick={() => chooseReference(active)}
               >
                 <Scan size={15} />
                 画布参考
               </button>
               {active.source ? (
                 <button
-                  disabled={job?.node === active.id}
+                  disabled={jobs.has(active.id)}
                   onClick={() =>
                     setBoard((prev) => updateDraft(prev, active.id, { reference: "" }))
                   }
                 >
                   <Unlink size={14} />
-                  断开{nodeName(byId.get(active.source)!)}
+                  移除参考 · {nodeName(byId.get(active.source)!)}
                 </button>
               ) : (
                 <span>{active.draft.reference ? "参考图编辑" : "文字创作"}</span>

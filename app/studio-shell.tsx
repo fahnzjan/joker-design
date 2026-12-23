@@ -6,6 +6,7 @@ import dynamic from "next/dynamic";
 import { usePathname, useRouter } from "next/navigation";
 import {
   useEffect,
+  useEffectEvent,
   useMemo,
   useRef,
   useState,
@@ -16,12 +17,15 @@ import {
   type ReactNode,
 } from "react";
 import {
+  ArrowLeft,
   ArrowUpRight,
   Check,
   ChevronLeft,
   ChevronRight,
   CircleHelp,
-  Clock,
+  CloudCheck,
+  CloudOff,
+  CloudUpload,
   Compass,
   Copy,
   Download,
@@ -37,13 +41,15 @@ import {
   Workflow,
   X,
 } from "lucide-react";
-import type { SavedBoard } from "./workspace";
+import { defaultBoardTitle, type SavedBoard } from "./workspace";
 import { BrandMark } from "./brand-mark";
 import type { Collection } from "./collection";
 import type { Composer } from "./composer";
 import type { PresetStyles } from "./preset-styles";
 import type { Canvas } from "./canvas";
 import { Login, useSession } from "./account";
+import { createImageQueue, imageLimit, type RunningJob } from "./image-jobs";
+import { useVideoJobs } from "./video/use-video-jobs";
 import { useBoards } from "./use-board";
 import {
   current,
@@ -53,10 +59,12 @@ import {
   nodeName,
   updateNode,
   resolvedDraft,
+  draftOrigin,
+  outputSource,
   updateDraft,
-  type Job,
   type Draft,
   type PromptPreset,
+  type ImageOrigin,
 } from "./workflow";
 import { artworks, cover, type Artwork } from "./gallery";
 
@@ -72,9 +80,56 @@ const navigation = [
   { label: "作品", icon: Images, href: "/works" },
   { label: "收藏", icon: Heart, href: "/favorites" },
 ];
-type RunningJob = Job & { boardId: string };
 const emptyErrors: Record<number, string> = {};
+const canvasSync = {
+  ready: { Icon: CloudCheck, label: "画布已保存" },
+  saving: { Icon: CloudUpload, label: "正在保存画布" },
+  error: { Icon: CloudOff, label: "画布同步失败" },
+};
 type Panel = "" | "登录" | "注册" | "设置" | "使用帮助" | "作品详情" | "未生成图片";
+
+function selectCanvasTitle(input: HTMLInputElement | null) {
+  input?.focus();
+  input?.select();
+}
+
+function CanvasTitle({ title, save }: { title: string; save: (value: string) => void }) {
+  const [editing, setEditing] = useState(false);
+  if (!editing) {
+    return (
+      <button
+        type="button"
+        className="canvas-title"
+        title={`${title} · 点击重命名`}
+        aria-label={`重命名画布 ${title}`}
+        onClick={() => setEditing(true)}
+      >
+        {title}
+      </button>
+    );
+  }
+  return (
+    <input
+      className="canvas-title"
+      aria-label="画布名称"
+      ref={selectCanvasTitle}
+      defaultValue={title}
+      placeholder={defaultBoardTitle}
+      onBlur={(event) => {
+        setEditing(false);
+        save(event.currentTarget.value);
+      }}
+      onKeyDown={(event) => {
+        event.stopPropagation();
+        if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+        if (event.key !== "Enter" && event.key !== "Escape") return;
+        event.preventDefault();
+        if (event.key === "Escape") event.currentTarget.value = title;
+        event.currentTarget.blur();
+      }}
+    />
+  );
+}
 
 function Modal({
   title,
@@ -143,7 +198,7 @@ type StudioViews = {
     createNewBoard: (patch?: Partial<Draft>, notice?: string) => void;
     openVideo: (draft: Draft) => void;
     deleteBoard: (id: string) => void;
-    runningBoard?: string;
+    runningBoards: Set<string>;
   };
   activeBoardId: string;
   canvas: Omit<ComponentProps<typeof Canvas>, "children">;
@@ -212,11 +267,13 @@ function Studio({
     boards,
     activeBoard,
     board,
+    renameBoard,
     setBoard,
     createBoard,
     selectBoard,
     deleteBoard,
     addResult,
+    updateVideo,
     history,
     favorites,
     saveFavorites,
@@ -224,13 +281,19 @@ function Studio({
     removeResultFromAll,
     status,
   } = useBoards(scope);
+  const videoJobs = useVideoJobs(boards, updateVideo);
   const activeBoardId = activeBoard?.id ?? "";
+  const canvasTitle = activeBoard?.title || defaultBoardTitle;
+  const sync = activeBoard && status !== "loading" ? canvasSync[status] : null;
   const target = canvas ? board.active : 0;
   const [panel, setPanel] = useState<Panel>("");
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [previousPath, setPreviousPath] = useState(pathname);
+  const [editOnEnter, setEditOnEnter] = useState(false);
+  const enteredCanvas = useRef(false);
   if (previousPath !== pathname) {
     setPreviousPath(pathname);
+    if (!canvas) setEditOnEnter(false);
     setPanel("");
     setAccountMenuOpen(false);
   }
@@ -280,7 +343,20 @@ function Studio({
   }, [needModels, loadingModels]);
   const [failure, setFailure] = useState("");
   const [nodeErrors, setNodeErrors] = useState<Record<string, Record<number, string>>>({});
-  const [job, setJob] = useState<RunningJob | null>(null);
+  const [imageQueue] = useState(createImageQueue);
+  const [jobs, setJobs] = useState<RunningJob[]>([]);
+  const boardJobs = new Map(
+    jobs.filter((job) => job.boardId === activeBoardId).map((job) => [job.node, job]),
+  );
+  const runningBoards = new Set(jobs.map((job) => job.boardId));
+  for (const item of boards) {
+    if (
+      item.board.nodes.some(
+        (node) => node.draft.video && videoJobs.submitting.has(node.draft.video.id),
+      )
+    )
+      runningBoards.add(item.id);
+  }
   const images = useMemo(
     () => new Map([...artworks, cover, ...history].map((art) => [art.id, art])),
     [history],
@@ -289,10 +365,9 @@ function Studio({
   const editMode = Boolean(stored.reference || (canvas && current(board)?.source));
   const available = modelsForMode(models, editMode);
   const draft = stored.video ? stored : selectDraft(available, stored);
-  const busy = canvas && !!activeBoardId && job?.boardId === activeBoardId && job.node === target;
+  const busy = canvas && boardJobs.has(target);
   const [message, setMessage] = useState("");
   const toastTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
-  const task = useRef<AbortController | null>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const focusOnEnter = useRef(false);
   useEffect(() => {
@@ -305,21 +380,41 @@ function Studio({
     clearTimeout(toastTimer.current);
     toastTimer.current = setTimeout(() => setMessage(""), 3200);
   }
+  const correctCount = useEffectEvent(() => {
+    if (draft.count === stored.count) return;
+    change({ count: draft.count });
+    notify(`当前模型不支持 ${stored.count} 张，已调整为 ${draft.count} 张`);
+  });
+  useEffect(() => {
+    if (draft.count === stored.count) return;
+    // The draft is already valid for display and submission. Cancel stale writes on navigation.
+    const timer = setTimeout(() => correctCount(), 0);
+    return () => clearTimeout(timer);
+  }, [draft.count, stored.count, draft.variant, activeBoardId, target, canvas]);
   useEffect(() => {
     if (!scope) return;
     return () => {
-      task.current?.abort();
+      imageQueue.dispose();
       clearTimeout(toastTimer.current);
     };
-  }, [scope]);
+  }, [scope, imageQueue]);
 
   function change(patch: Partial<Draft>) {
     if (canvas) setBoard((prev) => updateDraft(prev, target, patch));
     else setQuick((prev) => ({ ...prev, ...patch }));
   }
-  function enterCanvas() {
+  function enterCanvas(mode: "overview" | "edit") {
+    setEditOnEnter(mode === "edit");
     setPanel("");
+    if (!canvas) enteredCanvas.current = true;
     router.push("/canvas");
+  }
+  function leaveCanvas() {
+    if (status === "saving") void flush();
+    // History length also counts other sites and forward entries.
+    const nav = (window as Window & { navigation?: { canGoBack: boolean } }).navigation;
+    if (nav?.canGoBack ?? enteredCanvas.current) router.back();
+    else router.replace("/");
   }
   function open(items: Artwork[], index: number) {
     setFailure("");
@@ -344,7 +439,7 @@ function Studio({
     if (!user) return setPanel("登录");
     if (status === "loading") return notify("画布加载中，请稍后再试");
     selectBoard(id);
-    enterCanvas();
+    enterCanvas("overview");
   }
   function addToBoard(art?: Artwork) {
     if (!user) return setPanel("登录");
@@ -365,7 +460,7 @@ function Studio({
       createBoard(nextDraft, art?.id);
       if (!art && (quick.prompt || quick.reference))
         setQuick((prev) => ({ ...prev, prompt: "", reference: "" }));
-      enterCanvas();
+      enterCanvas("edit");
       return;
     }
     const existing = board.nodes.find((node) =>
@@ -399,7 +494,7 @@ function Studio({
         !first.draft.video &&
         !first.draft.reference &&
         !first.draft.prompt &&
-        job?.boardId !== activeBoardId
+        !runningBoards.has(activeBoardId)
       ) {
         setBoard(
           updateNode(board, first.id, (node) => ({
@@ -411,27 +506,21 @@ function Studio({
       } else setBoard((prev) => insertNode(prev, nextDraft, undefined, art?.id));
       if (!art) setQuick((prev) => ({ ...prev, prompt: "", reference: "" }));
     }
-    enterCanvas();
+    enterCanvas("edit");
   }
   function createNewBoard(patch?: Partial<Draft>, notice?: string) {
     if (!user) return setPanel("登录");
     if (status === "loading") return notify("画布加载中，请稍后再试");
     createBoard({ ...initial, model: draft.model, variant: draft.variant, ...patch });
-    enterCanvas();
+    enterCanvas("edit");
     if (notice) notify(notice);
-  }
-  function openRecentBoard() {
-    if (!user) return setPanel("登录");
-    if (status === "loading") return notify("画布加载中，请稍后再试");
-    if (sortedBoards[0]) openBoard(sortedBoards[0].id);
-    else createNewBoard();
   }
   function remix(art: Artwork, useReference = false) {
     if (
       canvas &&
       useReference &&
       current(board)?.source &&
-      !window.confirm("使用这张参考图将断开当前节点的上游连线，继续吗？")
+      !window.confirm("要替换下次生成使用的参考图吗？已有图片的来源会保留。")
     )
       return;
     if (!canvas) {
@@ -447,7 +536,7 @@ function Studio({
         option: art.option,
       });
       focusOnEnter.current = true;
-      enterCanvas();
+      enterCanvas("edit");
       return;
     }
     setPanel("");
@@ -472,11 +561,19 @@ function Studio({
 
   async function runTask(
     taskDraft: Draft,
-    destination?: { boardId: string; nodeId: number; label: string },
+    destination?: {
+      boardId: string;
+      nodeId: number;
+      label: string;
+      preview?: string;
+      origin?: ImageOrigin | null;
+    },
   ) {
     if (!user) return setPanel("登录");
     if (loadingModels) return notify("正在获取模型，请稍候");
-    if (task.current) return notify("已有任务进行中，请等待完成或取消");
+    if (imageQueue.size >= imageLimit) return notify("已有 8 组图片任务，请等待完成或取消一组");
+    if (!Number.isInteger(taskDraft.count) || taskDraft.count < 1 || taskDraft.count > imageLimit)
+      return notify("请选择 1 至 8 张图片");
     if (Array.from(taskDraft.prompt).length > 4000) {
       return notify("应用预设后超过 4000 字，请先精简描述");
     }
@@ -499,6 +596,8 @@ function Studio({
       setPanel("设置");
       return;
     }
+    if (!selected.counts.includes(taskDraft.count))
+      return notify("请重新选择当前模型支持的生成张数。");
     const frame = framesFor(selected, option).find((f) => f.ratio === taskDraft.ratio);
     if (!frame || frame.option.code !== option.code) {
       return notify("当前质量没有匹配的画幅，请重新选择画幅或模型。");
@@ -509,56 +608,70 @@ function Studio({
       const entry = createBoard(taskDraft);
       const node = entry.board.nodes[0];
       destination = { boardId: entry.id, nodeId: node.id, label: nodeName(node) };
-      enterCanvas();
+      enterCanvas("edit");
     }
-    const { boardId: targetBoardId, nodeId: targetNodeId, label } = destination;
-    const controller = new AbortController();
-    task.current = controller;
+    const {
+      boardId: targetBoardId,
+      nodeId: targetNodeId,
+      label,
+      preview,
+      origin = null,
+    } = destination;
+    const batch = imageQueue.start(
+      targetBoardId,
+      targetNodeId,
+      taskDraft.count,
+      async (signal, progress) => {
+        const { generate } = await import("./studio");
+        signal.throwIfAborted();
+        return generate(
+          { ...taskDraft, variant: selected.variant, option: option.code },
+          signal,
+          progress,
+        );
+      },
+      (result) => addResult(targetBoardId, targetNodeId, result, origin),
+      (job) =>
+        setJobs((previous) => {
+          const others = previous.filter(
+            (item) => item.boardId !== targetBoardId || item.node !== targetNodeId,
+          );
+          return job
+            ? [
+                ...others,
+                {
+                  ...job,
+                  preview: taskDraft.reference || preview || "",
+                  source: origin?.node ?? null,
+                },
+              ]
+            : others;
+        }),
+    );
+    if (!batch) return notify("该节点已有生成任务");
     setMessage("");
     setFailure("");
-    setNodeErrors((prev) => ({
-      ...prev,
-      [targetBoardId]: { ...prev[targetBoardId], [targetNodeId]: "" },
-    }));
-    setJob({
-      boardId: targetBoardId,
-      node: targetNodeId,
-      completed: 0,
-      total: taskDraft.count,
-    });
-    const results: Artwork[] = [];
-    try {
-      const { generate } = await import("./studio");
-      for (let i = 0; i < taskDraft.count; i++) {
-        controller.signal.throwIfAborted();
-        const result = await generate(
-          { ...taskDraft, variant: selected.variant, option: option.code },
-          controller.signal,
-        );
-        controller.signal.throwIfAborted();
-        results.push(result);
-        addResult(targetBoardId, targetNodeId, result);
-        setJob((previous) => previous && { ...previous, completed: i + 1 });
-      }
-    } catch (error) {
-      if (!controller.signal.aborted) {
-        const reason =
-          error instanceof Error && !(error instanceof TypeError)
-            ? error.message
-            : "无法连接图片服务，请稍后重试。";
-        const prefix = results.length
-          ? `已保留 ${results.length} 张，后续生成失败。`
-          : "生成失败。";
-        setNodeErrors((prev) => ({
-          ...prev,
-          [targetBoardId]: { ...prev[targetBoardId], [targetNodeId]: prefix + reason },
-        }));
-        notify(`${label} 任务未完成，可选中节点查看原因`);
-      }
-    } finally {
-      if (controller.signal.aborted) notify("已停止等待并取消后续图片，已提交的请求仍可能计费");
-      task.current = null;
-      setJob(null);
+    const showError = (message: string) =>
+      setNodeErrors((prev) => ({
+        ...prev,
+        [targetBoardId]: { ...prev[targetBoardId], [targetNodeId]: message },
+      }));
+    showError("");
+    const outcome = await batch;
+    if (outcome.disposed) return;
+    if (outcome.cancelled) {
+      notify(label + " 已停止等待，已提交的请求仍可能计费");
+    } else if (outcome.failure) {
+      const error = outcome.failure;
+      const reason =
+        error instanceof Error && !(error instanceof TypeError)
+          ? error.message
+          : "无法连接图片服务，请稍后重试。";
+      showError(
+        (outcome.completed ? `已保留 ${outcome.completed} 张，其余图片未完成。` : "生成失败。") +
+          reason,
+      );
+      notify(label + " 任务未完成，可选中节点查看原因");
     }
   }
 
@@ -568,13 +681,15 @@ function Studio({
     if (!user) return setPanel("登录");
     if (!activeBoardId) return;
     if (node.source && !draft.reference) {
-      notify("上游节点缺少可用图片，请补充图片或断开连线");
+      notify("上游节点缺少可用图片，请补充图片或移除参考");
       return;
     }
     void runTask(draft, {
       boardId: activeBoardId,
       nodeId: target,
       label: nodeName(node),
+      preview: outputSource(node, images),
+      origin: draftOrigin(board, node),
     });
   }
 
@@ -604,10 +719,10 @@ function Studio({
               prev.nodes.find((n) => n.draft.video?.id === video.video?.id)?.id ?? prev.active,
           }));
         } else createBoard(video);
-        enterCanvas();
+        enterCanvas("edit");
       },
       deleteBoard,
-      runningBoard: job?.boardId,
+      runningBoards,
     },
     activeBoardId,
     history,
@@ -628,8 +743,8 @@ function Studio({
           ? () => createNewBoard(draft)
           : () => void runTask(generationDraft(draft, selection)),
       busy,
-      blocked: !creating && !!job && !busy,
-      cancel: () => task.current?.abort(),
+      blocked: !creating && jobs.length >= imageLimit && !busy,
+      cancel: () => imageQueue.cancel(activeBoardId, target),
     },
     presets: {
       hidden: creating,
@@ -637,13 +752,15 @@ function Studio({
       onSelect: setSelection,
     },
     canvas: {
+      editOnEnter,
       activeRatio: draft.ratio,
       board,
       setBoard,
       images,
-      job: job?.boardId === activeBoardId ? job : null,
+      jobs: boardJobs,
+      videoJobs,
       errors: nodeErrors[activeBoardId] ?? emptyErrors,
-      cancel: () => task.current?.abort(),
+      cancel: (node) => imageQueue.cancel(activeBoardId, node),
       run: runInCanvas,
       open: (node) => {
         const items = node.results.map((id) => images.get(id)).filter((item) => !!item);
@@ -668,14 +785,38 @@ function Studio({
         <header className="topbar">
           <div className="topbar-inner">
             <div className="topbar-left">
+              {canvas && (
+                <button
+                  type="button"
+                  className="canvas-back"
+                  aria-label="返回上一页"
+                  title="返回上一页"
+                  onClick={leaveCanvas}
+                >
+                  <ArrowLeft size={19} aria-hidden="true" />
+                </button>
+              )}
               <Link className="brand" aria-label="小丑创作首页" prefetch={false} href="/">
                 {canvas ? (
-                  <BrandMark size={32} />
+                  <BrandMark size={26} />
                 ) : (
                   <span className="topbar-wordmark">小丑创作</span>
                 )}
               </Link>
-              {!canvas && (
+              {canvas ? (
+                <>
+                  {user && status !== "loading" ? (
+                    <CanvasTitle key={activeBoardId} title={canvasTitle} save={renameBoard} />
+                  ) : (
+                    <strong className="canvas-title">{canvasTitle}</strong>
+                  )}
+                  {sync && (
+                    <span className="canvas-sync" data-status={status} title={sync.label}>
+                      <sync.Icon size={16} aria-label={sync.label} />
+                    </span>
+                  )}
+                </>
+              ) : (
                 <nav className="topnav" aria-label="主导航">
                   {navigation.map(({ label, href }) => (
                     <Link
@@ -700,7 +841,7 @@ function Studio({
               )}
             </div>
             <div className="topbar-right">
-              {canvas ? (
+              {canvas && (
                 <nav className="topnav topnav-canvas" aria-label="主导航">
                   {navigation.map(({ label, href }) => (
                     <Link
@@ -713,18 +854,6 @@ function Studio({
                     </Link>
                   ))}
                 </nav>
-              ) : (
-                <button
-                  type="button"
-                  className="recent-nav-btn"
-                  onClick={openRecentBoard}
-                  title={
-                    sortedBoards[0] ? `打开最近画布：${sortedBoards[0].title}` : "进入画布创作"
-                  }
-                >
-                  <Clock size={15} aria-hidden="true" />
-                  <span>最近画布</span>
-                </button>
               )}
               <div className="account-menu" ref={accountMenuRef}>
                 <button
@@ -1015,9 +1144,10 @@ function Studio({
                 <>
                   <h3>画布操作</h3>
                   <p>
-                    选中节点后，在节点下方编辑。点击空白处收起面板。用「画布参考」选已有图片，或点节点右侧
-                    +
-                    引用当前结果或上传的参考图。连线后，下游将使用上游当前展示的图片。点击「整理节点」自动排列并查看全部节点。
+                    选中节点后，在节点下方编辑。点击空白处收起面板。用「画布参考」选已有图片，或点节点上方的「新建下游」引用当前结果或上传的参考图。实线表示当前图片的生成来源，虚线表示下次生成将使用的其他参考节点。更换或移除参考图会保留已有图片的来源。
+                  </p>
+                  <p>
+                    点击「整理节点」按图片尺寸和连线排列。节点较多时可在「查看全部」和「聚焦当前」之间切换。点击「撤销整理」恢复整理前的位置和视角。
                   </p>
                   <p>
                     在画布空白处按 Tab

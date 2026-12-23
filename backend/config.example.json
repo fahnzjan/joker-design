@@ -1,5 +1,7 @@
 {
+  "qiniu": { "bucket": "", "access_key": "", "secret_key": "" },
   "database_url": "",
+  "redis_addr": "",
   "base_url": "https://subrouter.ai/v1",
   "api_key": ""
 }

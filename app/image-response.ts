@@ -2,6 +2,8 @@ type Output = { b64_json?: string; url?: string };
 type ImageResponse = {
   id?: string;
   status?: string;
+  progress?: number;
+  estimated_progress?: number;
   data?: Output[];
   result?: { images?: Output[] };
   error?: { message?: string } | string;
@@ -32,6 +34,7 @@ export function imageSource(result: ImageResponse): string {
     return "data:image/" + type + ";base64," + data;
   }
   if (typeof output?.url === "string") {
+    if (/^\/api\/mira\/workspace\/assets\/[a-f0-9]{64}$/.test(output.url)) return output.url;
     if (/^data:image\/(png|jpe?g|webp);base64,/i.test(output.url)) return output.url;
     if (/^https:\/\//i.test(output.url)) return output.url;
   }

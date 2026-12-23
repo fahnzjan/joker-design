@@ -22,7 +22,10 @@ export interface ImageRule {
   resolution?: string;
 }
 
+export type NumberOptions = number[] | { min: number; max: number; step: number };
+
 export interface MiraProfile {
+  counts?: NumberOptions;
   ratios?: string[];
   count?: "one" | "omit";
   size_mode?:
@@ -37,6 +40,10 @@ export interface MiraProfile {
 }
 
 export interface VideoRoute {
+  durations?: NumberOptions;
+  defaultSeconds?: number;
+  defaultResolution?: string;
+  defaultRatio?: string;
   listing: string;
   provider: string;
   model: string;

@@ -10,8 +10,8 @@ import (
 )
 
 func TestVideoWaveform(t *testing.T) {
-	s := service{db: &store{dir: t.TempDir()}}
-	owner := user{ID: "alice"}
+	s := service{db: fixtureStore(t)}
+	owner := user{ID: "u1"}
 	for _, kind := range []string{"delayed", "silent", "absent"} {
 		t.Run(kind, func(t *testing.T) {
 			id := randomID()
@@ -27,7 +27,7 @@ func TestVideoWaveform(t *testing.T) {
 			}
 			_, err := mediaTool(t.Context(), "ffmpeg", append(args, "-c:v", "libx264", "-c:a", "aac", file)...)
 			must(t, err)
-			must(t, saveVideo(dir, videoRecord{Info: videoInfo{ID: id, Status: "completed"}}))
+			must(t, s.db.insertClip(t.Context(), owner.ID, videoInfo{ID: id, Status: "completed"}))
 			get := func(u user, code int) []byte {
 				r := httptest.NewRequest("GET", "/videos/"+id+"/waveform", nil)
 				r.SetPathValue("id", id)

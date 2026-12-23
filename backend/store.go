@@ -81,6 +81,7 @@ type session struct {
 }
 
 type store struct {
+	mirror                  *mediaMirror
 	pool                    *pgxpool.Pool
 	dir, setup              string
 	mu                      sync.Mutex // per-process rate limits only

@@ -57,6 +57,15 @@ export function modelModes(m: DiscoveredModel) {
   return modes.length ? modes : [types.has("other") ? "其他模型" : "用途待确认"];
 }
 
+export function durationLabel(video: VideoRoute) {
+  const durations = video.durations ?? { min: video.min, max: video.max, step: 1 };
+  if (Array.isArray(durations))
+    return durations.length ? durations.join("、") + " 秒" : "未选择时长";
+  const { min, max, step } = durations;
+  if (min === max) return min + " 秒";
+  return min + "–" + max + " 秒" + (step > 1 ? "（步长 " + step + " 秒）" : "");
+}
+
 export function modelDetails(item: DiscoveredModel, routes: VideoRoute[], saved?: MiraModel) {
   const fields = item.info?.parameters ?? [];
   const parameters = fields.map(({ name, detail }) => ({
@@ -86,7 +95,7 @@ export function modelDetails(item: DiscoveredModel, routes: VideoRoute[], saved?
   const summary = video
     ? [
         video.provider,
-        video.min + "–" + video.max + " 秒",
+        durationLabel(video),
         video.resolutions.join(" / "),
         video.ratios.join("、"),
         ...(video.audio ? ["可选音频"] : video.fixed_audio ? ["含音轨"] : []),

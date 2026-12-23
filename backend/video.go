@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"os"
@@ -17,21 +18,27 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // Protocol settings belong to the token's model definition. Public choices
 // carry capabilities only. A nil protocol is never used for submission.
 type videoSpec struct {
-	Listing     string         `json:"listing"`
-	Provider    string         `json:"provider"`
-	Model       string         `json:"model"`
-	Min         int            `json:"min"`
-	Max         int            `json:"max"`
-	Resolutions []string       `json:"resolutions"`
-	Ratios      []string       `json:"ratios"`
-	Audio       bool           `json:"audio"`
-	FixedAudio  bool           `json:"fixed_audio,omitempty"`
-	Protocol    *videoProtocol `json:"protocol,omitempty"`
+	Listing           string         `json:"listing"`
+	Provider          string         `json:"provider"`
+	Model             string         `json:"model"`
+	Min               int            `json:"min"`
+	Max               int            `json:"max"`
+	Durations         *numberOptions `json:"durations,omitempty"`
+	Resolutions       []string       `json:"resolutions"`
+	Ratios            []string       `json:"ratios"`
+	DefaultSeconds    int            `json:"defaultSeconds,omitempty"`
+	DefaultResolution string         `json:"defaultResolution,omitempty"`
+	DefaultRatio      string         `json:"defaultRatio,omitempty"`
+	Audio             bool           `json:"audio"`
+	FixedAudio        bool           `json:"fixed_audio,omitempty"`
+	Protocol          *videoProtocol `json:"protocol,omitempty"`
 }
 
 type videoProtocol struct {
@@ -62,11 +69,39 @@ func validOptions(values []string, pattern *regexp.Regexp) bool {
 	return true
 }
 
+// Resolve older profiles using the composer's original initial selection.
+// Keep min/max for clients and token editors that predate durations.
+func (v videoSpec) withParameterDefaults() videoSpec {
+	options := v.durationOptions()
+	seconds := options.choices(60)
+	if len(seconds) == 0 || len(v.Resolutions) == 0 || len(v.Ratios) == 0 {
+		return v
+	}
+	v.Durations = &options
+	v.Min, v.Max = seconds[0], seconds[len(seconds)-1]
+	if v.DefaultSeconds == 0 {
+		v.DefaultSeconds = slices.MinFunc(seconds, func(a, b int) int {
+			return int(math.Abs(float64(a-5)) - math.Abs(float64(b-5)))
+		})
+	}
+	if v.DefaultResolution == "" {
+		v.DefaultResolution = v.Resolutions[0]
+	}
+	if v.DefaultRatio == "" {
+		v.DefaultRatio = v.Ratios[0]
+	}
+	return v
+}
+
 func (v videoSpec) valid() bool {
 	p := v.Protocol
+	seconds := v.durationOptions().choices(60)
 	return listingNumber.MatchString(v.Listing) && validName(v.Provider) && strings.TrimSpace(v.Provider) == v.Provider &&
 		!sensitiveField.MatchString(v.Provider) && publicModelName.MatchString(v.Model) && !sensitiveField.MatchString(v.Model) &&
-		v.Min > 0 && v.Min <= v.Max && v.Max <= 60 && validOptions(v.Resolutions, parameter) && validOptions(v.Ratios, aspect) &&
+		len(seconds) > 0 && validOptions(v.Resolutions, parameter) && validOptions(v.Ratios, aspect) &&
+		(v.DefaultSeconds == 0 || slices.Contains(seconds, v.DefaultSeconds)) &&
+		(v.DefaultResolution == "" || slices.Contains(v.Resolutions, v.DefaultResolution)) &&
+		(v.DefaultRatio == "" || slices.Contains(v.Ratios, v.DefaultRatio)) &&
 		p != nil && (p.Format == "json" || p.Format == "multipart") && (p.Duration == "seconds" || p.Duration == "duration") &&
 		(p.Reference == "" || (p.Format == "json" && p.Reference == "reference_videos") ||
 			(p.Format == "multipart" && (p.Reference == "reference_video" || p.Reference == "input_reference"))) &&
@@ -109,9 +144,11 @@ func (m model) videoEnabled() bool { _, ok := m.videoSpec(); return ok }
 
 type videoChoice struct {
 	videoSpec
-	Reshoot string `json:"reshoot,omitempty"`
-	Variant string `json:"variant"`
-	channel string
+	AspectRatios     []string `json:"aspectRatios,omitempty"`
+	EstimatedCredits int      `json:"estimatedCredits,omitempty"`
+	Reshoot          string   `json:"reshoot,omitempty"`
+	Variant          string   `json:"variant"`
+	channel          string
 }
 
 func videoCatalog(channels []credential) []videoChoice {
@@ -163,12 +200,32 @@ func (v videoSpec) payload(in videoInput) (videoPayload, error) {
 }
 
 func (v videoSpec) validateInput(in videoInput) error {
-	if strings.TrimSpace(in.Prompt) == "" || len(in.Prompt) > 16000 || in.Seconds < v.Min || in.Seconds > v.Max ||
-		!slices.Contains(v.Resolutions, in.Resolution) || !slices.Contains(v.Ratios, in.Ratio) || in.Audio != nil && !v.Audio {
-		return errors.New("请检查视频描述、时长、分辨率、画幅和音频选项")
-	}
 	if !v.valid() {
 		return errors.New("视频协议配置无效")
+	}
+	if strings.TrimSpace(in.Prompt) == "" || len(in.Prompt) > 16000 {
+		return errors.New("请填写有效的视频描述")
+	}
+	options := v.durationOptions()
+	seconds := options.choices(60)
+	if !slices.Contains(seconds, in.Seconds) {
+		if options.values != nil {
+			labels := make([]string, len(seconds))
+			for i, n := range seconds {
+				labels[i] = strconv.Itoa(n)
+			}
+			return fmt.Errorf("%s 不支持时长 %d 秒，可选时长为 %s 秒", v.Model, in.Seconds, strings.Join(labels, "、"))
+		}
+		return fmt.Errorf("%s 不支持时长 %d 秒，支持 %d–%d 秒，步长 %d 秒", v.Model, in.Seconds, options.Min, seconds[len(seconds)-1], options.Step)
+	}
+	if !slices.Contains(v.Resolutions, in.Resolution) {
+		return fmt.Errorf("%s 不支持该分辨率，可选分辨率为 %s", v.Model, strings.Join(v.Resolutions, "、"))
+	}
+	if !slices.Contains(v.Ratios, in.Ratio) {
+		return fmt.Errorf("%s 不支持该画幅，可选画幅为 %s", v.Model, strings.Join(v.Ratios, "、"))
+	}
+	if in.Audio != nil && !v.Audio {
+		return fmt.Errorf("%s 不支持设置音频", v.Model)
 	}
 	return nil
 }
@@ -211,6 +268,7 @@ func (v videoSpec) videoBody(in videoInput, referenceURL string, clip io.Reader)
 }
 
 type videoReply struct {
+	Progress *float64 `json:"-"`
 	response string
 	meta     videoReceipt
 	ID       string `json:"id"`
@@ -250,8 +308,7 @@ func (v videoSpec) jobID(r videoReply) string {
 	return r.ID
 }
 
-// Only media reads can wait for a worker. Job submissions keep their
-// immediate busy response and must never be retried automatically.
+// Heavy local editing and media work stays bounded separately from upstream requests.
 func (s *service) acquireVideoSlot(ctx context.Context, media bool) bool {
 	select {
 	case s.videoSlots <- struct{}{}:
@@ -277,13 +334,22 @@ func (s *service) videoRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /video-exports/{id}/download", s.db.required(false, s.getExport))
 	mux.HandleFunc("GET /video-models", func(w http.ResponseWriter, r *http.Request) {
 		list, err := s.videoChoices(r.Context(), false)
-		if !dbFailed(w, err) {
-			for i := range list {
-				list[i].Reshoot = s.reshootMode(list[i].videoSpec)
-				list[i].Protocol = nil
-			}
-			respond(w, list)
+		var credits int
+		if err == nil && len(list) > 0 && s.cfg.RedisAddr != "" {
+			err = s.db.pool.QueryRow(r.Context(), "SELECT mira_generation_credits()").Scan(&credits)
 		}
+		if dbFailed(w, err) {
+			return
+		}
+		for i := range list {
+			// Resolve display defaults after binding so legacy queued jobs retain their variant.
+			list[i].videoSpec = list[i].withParameterDefaults()
+			list[i].AspectRatios = list[i].Ratios
+			list[i].EstimatedCredits = credits
+			list[i].Reshoot = s.reshootMode(list[i].videoSpec)
+			list[i].Protocol = nil
+		}
+		respond(w, list)
 	})
 	route := func(pattern string, h func(http.ResponseWriter, *http.Request, user)) {
 		mux.HandleFunc(pattern, s.db.required(false, func(w http.ResponseWriter, r *http.Request, u user) {
@@ -292,12 +358,32 @@ func (s *service) videoRoutes(mux *http.ServeMux) {
 				http.NotFound(w, r)
 				return
 			}
-			media := strings.HasPrefix(pattern, "GET /videos/{id}/") || pattern == "GET /videos" && r.URL.Query().Has("ids")
-			if !s.acquireVideoSlot(r.Context(), media) {
-				fail(w, 429, "视频服务忙，请稍后再试。")
-				return
+			switch pattern {
+			case "POST /videos", "POST /videos/{id}/reshoot":
+				// A busy response must precede any paid submission.
+				select {
+				case s.videoSubmissions <- struct{}{}:
+					defer func() { <-s.videoSubmissions }()
+				default:
+					fail(w, 429, "视频提交较多，未提交本次请求，请稍后再试。")
+					return
+				}
+			case "GET /videos/{id}":
+				select {
+				case s.videoPolls <- struct{}{}:
+					defer func() { <-s.videoPolls }()
+				default:
+					fail(w, 429, "正在查询其他视频，请稍后重新查询。")
+					return
+				}
 			}
-			defer func() { <-s.videoSlots }()
+			if pattern != "POST /videos" && pattern != "GET /videos/{id}" {
+				if !s.acquireVideoSlot(r.Context(), r.Method == http.MethodGet) {
+					fail(w, 429, "视频服务忙，请稍后再试。")
+					return
+				}
+				defer func() { <-s.videoSlots }()
+			}
 			h(w, r, u)
 		}))
 	}
@@ -395,6 +481,7 @@ func (s *service) callVideoAPI(ctx context.Context, key, id string, body videoPa
 }
 
 type videoInfo struct {
+	Progress   *float64      `json:"progress,omitempty"`
 	Seconds    int           `json:"seconds,omitempty"`
 	Resolution string        `json:"resolution,omitempty"`
 	Ratio      string        `json:"ratio,omitempty"`
@@ -409,12 +496,14 @@ type videoInfo struct {
 	Height     int           `json:"height,omitempty"`
 }
 type videoRecord struct {
-	Prompt                 string     `json:"prompt,omitempty"`
-	ProviderElapsedSeconds *int64     `json:"provider_elapsed_seconds,omitempty"`
-	Spec                   *videoSpec `json:"spec,omitempty"`
-	Info                   videoInfo
-	Variant                string
-	UpstreamID             string
+	Managed                bool                 `json:"managed,omitempty"`
+	Prompt                 string               `json:"prompt,omitempty"`
+	ProviderElapsedSeconds *int64               `json:"provider_elapsed_seconds,omitempty"`
+	Spec                   *videoSpec           `json:"spec,omitempty"`
+	Info                   videoInfo            `json:"info"`
+	Variant                string               `json:"variant,omitempty"`
+	Parameters             generationParameters `json:"parameters,omitzero"`
+	UpstreamID             string               `json:"-"`
 }
 
 var localVideoID = regexp.MustCompile(`^[a-f0-9]{48}$`)
@@ -422,16 +511,81 @@ var localVideoID = regexp.MustCompile(`^[a-f0-9]{48}$`)
 func (s *service) videoDir(u user, id string) string {
 	return filepath.Join(s.db.dir, "videos", fingerprint("owner", u.ID), id)
 }
-func saveVideo(dir string, rec videoRecord) error {
-	return writeFile(filepath.Join(dir, "job.json"), func(w io.Writer) error { return json.NewEncoder(w).Encode(rec) })
-}
-func readVideo(dir string) (videoRecord, error) {
-	var rec videoRecord
-	data, err := os.ReadFile(filepath.Join(dir, "job.json"))
-	if err == nil {
-		err = json.Unmarshal(data, &rec)
+
+// Keep the public status (including unknown and in_progress) in info. The
+// queue phase describes what the dispatcher should do next.
+func (rec videoRecord) phase() string {
+	switch rec.Info.Status {
+	case "submitting":
+		return "sending"
+	case "queued":
+		if rec.UpstreamID == "" {
+			return "queued"
+		}
+		return "polling"
+	case "in_progress":
+		return "polling"
+	case "completed":
+		return "done"
+	default:
+		return "failed"
 	}
+}
+
+func (rec videoRecord) failure() string {
+	if d := rec.Info.LastQuery; d != nil {
+		return d.Message
+	}
+	if d := rec.Info.Receipt; d != nil {
+		return d.Message
+	}
+	return ""
+}
+
+// One insert publishes both the video metadata and (when managed) the work.
+func (db *store) insertVideo(ctx context.Context, uid string, rec videoRecord, c videoChoice, body videoPayload) error {
+	var payload any
+	if rec.Managed {
+		payload = jobPayload(body.contentType, body.data)
+	}
+	_, err := db.pool.Exec(ctx, `INSERT INTO mira_generation_jobs
+ (id,user_id,kind,phase,channel,selection,content_type,payload,result,upstream_id,error,created_at)
+ VALUES ($1,$2,'video',$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+		rec.Info.ID, uid, rec.phase(), c.channel, c.Variant, body.contentType, payload, rec, rec.UpstreamID, rec.failure(), time.UnixMilli(rec.Info.Created))
+	return err
+}
+
+func (db *store) insertClip(ctx context.Context, uid string, info videoInfo) error {
+	return db.insertVideo(ctx, uid, videoRecord{Info: info}, videoChoice{}, videoPayload{})
+}
+
+// Frame, waveform and export requests need only the public clip metadata.
+func (db *store) completedVideo(ctx context.Context, uid, id string) (videoInfo, error) {
+	var info videoInfo
+	err := db.pool.QueryRow(ctx, `SELECT result->'info' FROM mira_generation_jobs
+ WHERE id=$1 AND user_id=$2 AND kind='video' AND phase='done'`, id, uid).Scan(&info)
+	return info, err
+}
+
+func (db *store) readVideo(ctx context.Context, uid, id string) (videoRecord, error) {
+	var rec videoRecord
+	err := db.pool.QueryRow(ctx, `SELECT result,upstream_id FROM mira_generation_jobs
+ WHERE id=$1 AND user_id=$2 AND kind='video' AND result ? 'info'`, id, uid).Scan(&rec, &rec.UpstreamID)
 	return rec, err
+}
+
+// Only direct-mode requests write without a worker lease.
+func (db *store) saveVideo(ctx context.Context, uid string, rec videoRecord) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	tag, err := db.pool.Exec(ctx, `UPDATE mira_generation_jobs SET phase=$3,result=$4,upstream_id=$5,error=$6,
+ payload=NULL,updated_at=now(),attempts=attempts+1,
+ due_at=now()+interval '4 seconds',dispatch_at=now()+interval '4 seconds'
+ WHERE id=$1 AND user_id=$2 AND kind='video' AND NOT (result @> '{"managed":true}')`, rec.Info.ID, uid, rec.phase(), rec, rec.UpstreamID, rec.failure())
+	if err == nil && tag.RowsAffected() == 0 {
+		return pgx.ErrNoRows
+	}
+	return err
 }
 
 // The canvas asks for just its video nodes. Keep cover bytes out of job
@@ -445,23 +599,24 @@ func (s *service) listVideoNodes(w http.ResponseWriter, r *http.Request, u user,
 		videoInfo
 		Poster string `json:"poster,omitempty"`
 	}
-	list := make([]node, 0, len(ids))
-	seen := make(map[string]bool)
-	for _, id := range ids {
+	infos, err := queryList[videoInfo](r.Context(), s.db.pool, `SELECT result->'info' FROM mira_generation_jobs
+ WHERE user_id=$1 AND kind='video' AND result ? 'info' AND id=ANY($2::text[]) ORDER BY array_position($2::text[],id)`, u.ID, ids)
+	if dbFailed(w, err) {
+		return
+	}
+	list := make([]node, 0, len(infos))
+	for _, info := range infos {
 		if r.Context().Err() != nil {
 			return
 		}
-		if seen[id] {
-			continue
-		}
-		seen[id] = true
-		dir := s.videoDir(u, id)
-		rec, err := readVideo(dir)
-		if err != nil || rec.Info.ID != id {
-			continue
-		}
-		item := node{videoInfo: rec.Info}
-		if rec.Info.Status == "completed" {
+		item := node{videoInfo: info}
+		if info.Status == "completed" {
+			dir := s.videoDir(u, info.ID)
+			if s.db.mirror != nil {
+				if err := s.db.ensureMedia(r.Context(), filepath.Join(dir, "poster.jpg")); err != nil {
+					_ = s.db.ensureMedia(r.Context(), filepath.Join(dir, "source.mp4"))
+				}
+			}
 			item.Poster = videoPoster(r.Context(), dir)
 		}
 		list = append(list, item)
@@ -474,24 +629,13 @@ func (s *service) listVideos(w http.ResponseWriter, r *http.Request, u user) {
 		s.listVideoNodes(w, r, u, strings.Split(query.Get("ids"), ","))
 		return
 	}
-	entries, err := os.ReadDir(s.videoDir(u, ""))
-	if err != nil && !os.IsNotExist(err) {
-		fail(w, 500, "视频列表读取失败。")
-		return
+	list, err := queryList[videoInfo](r.Context(), s.db.pool, `SELECT result->'info' FROM mira_generation_jobs
+ WHERE user_id=$1 AND kind='video' AND result ? 'info' ORDER BY created_at DESC,id`, u.ID)
+	if !dbFailed(w, err) {
+		respond(w, list)
 	}
-	list := []videoInfo{}
-	for _, entry := range entries {
-		if !localVideoID.MatchString(entry.Name()) {
-			continue
-		}
-		rec, err := readVideo(s.videoDir(u, entry.Name()))
-		if err == nil {
-			list = append(list, rec.Info)
-		}
-	}
-	slices.SortFunc(list, func(a, b videoInfo) int { return int(b.Created - a.Created) })
-	respond(w, list)
 }
+
 func (s *service) submitVideo(w http.ResponseWriter, r *http.Request, u user) {
 	var in videoInput
 	if !decode(w, r, &in) {
@@ -514,24 +658,39 @@ func (s *service) submitVideoJob(w http.ResponseWriter, r *http.Request, u user,
 		ID: randomID(), Name: c.Provider + " · " + c.Model, Created: time.Now().UnixMilli(), Status: "submitting",
 		Seconds: in.Seconds, Resolution: in.Resolution, Ratio: in.Ratio,
 	}}
-	dir := s.videoDir(u, rec.Info.ID)
-	if os.MkdirAll(dir, 0700) != nil || saveVideo(dir, rec) != nil {
-		fail(w, 500, "无法保存视频任务，未提交。")
+	if s.cfg.RedisAddr != "" {
+		rec.Managed = true
+		rec.Info.Status = "queued"
+	}
+	rec.Parameters.Submit = generationSubmit("/videos", body.contentType, body.data, "")
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+	defer cancel()
+	if s.db.insertVideo(ctx, u.ID, rec, c, body) != nil {
+		fail(w, 500, "视频任务保存未确认，请核对任务记录。")
 		return
 	}
-	exchange := generationSubmit("/videos", body.contentType, body.data, "")
-	saveVideoExchange(dir, exchange)
-	// Never replay a paid POST. Persist the returned ID even if the browser disconnects.
-	start := time.Now()
-	out, err := s.videoCall(context.WithoutCancel(r.Context()), c, "", body)
-	rec.submitted(c.videoSpec, out, err, start)
-	exchange.HTTP, exchange.Response, exchange.Error = out.meta.HTTP, out.response, rec.Info.Receipt.Message
-	saveVideoExchange(dir, exchange)
-	if saveVideo(dir, rec) != nil {
+	if rec.Managed {
+		accepted(w, rec.Info)
+		return
+	}
+	s.sendVideo(context.WithoutCancel(r.Context()), c, body, &rec)
+	if s.db.saveVideo(r.Context(), u.ID, rec) != nil {
 		fail(w, 500, "任务回执保存失败，请核对上游记录，勿重复提交。")
 		return
 	}
 	respond(w, rec.Info)
+}
+
+func (s *service) sendVideo(ctx context.Context, c videoChoice, body videoPayload, rec *videoRecord) {
+	start := time.Now()
+	out, err := s.videoCall(ctx, c, "", body)
+	rec.submitted(c.videoSpec, out, err, start)
+	exchange := rec.Parameters.Submit
+	if exchange == nil {
+		exchange = generationSubmit("/videos", body.contentType, body.data, "")
+		rec.Parameters.Submit = exchange
+	}
+	exchange.HTTP, exchange.Response, exchange.Error = out.meta.HTTP, out.response, rec.Info.Receipt.Message
 }
 
 var polling sync.Map
@@ -543,12 +702,15 @@ func (s *service) pollVideo(w http.ResponseWriter, r *http.Request, u user) {
 		return
 	}
 	defer polling.Delete(dir)
-	rec, err := readVideo(dir)
-	if err != nil {
+	rec, err := s.db.readVideo(r.Context(), u.ID, r.PathValue("id"))
+	if errors.Is(err, pgx.ErrNoRows) {
 		http.NotFound(w, r)
 		return
 	}
-	if rec.Info.Status != "queued" && rec.Info.Status != "in_progress" {
+	if dbFailed(w, err) {
+		return
+	}
+	if rec.Managed || (rec.Info.Status != "queued" && rec.Info.Status != "in_progress") {
 		respond(w, rec.Info)
 		return
 	}
@@ -556,16 +718,29 @@ func (s *service) pollVideo(w http.ResponseWriter, r *http.Request, u user) {
 	if !ok {
 		return
 	}
-	// Keep the original response mapping when a route is edited mid-job.
-	if v := rec.Spec; v != nil && v.valid() && v.Listing == c.Listing && v.Model == c.Model {
-		c.videoSpec = *v
-	}
 	if !upstreamVideoID.MatchString(rec.UpstreamID) {
 		fail(w, 409, "任务编号异常。")
 		return
 	}
+	s.refreshVideo(r.Context(), dir, &rec, c)
+	if s.db.saveVideo(r.Context(), u.ID, rec) != nil {
+		fail(w, 500, "保存任务状态失败。")
+		return
+	}
+	if d := rec.Info.LastQuery; d.Code != "ok" && d.Code != "failed" {
+		fail(w, 502, d.Message+"。可稍后重新查询，请勿重复生成。")
+		return
+	}
+	respond(w, rec.Info)
+}
+
+func (s *service) refreshVideo(ctx context.Context, dir string, rec *videoRecord, c videoChoice) {
+	// Keep the original response mapping when a route is edited mid-job.
+	if v := rec.Spec; v != nil && v.valid() && v.Listing == c.Listing && v.Model == c.Model {
+		c.videoSpec = *v
+	}
 	start := time.Now()
-	out, err := s.videoCall(r.Context(), c, rec.UpstreamID, videoPayload{})
+	out, err := s.videoCall(ctx, c, rec.UpstreamID, videoPayload{})
 	var download videoDownloader
 	if err == nil && c.useContent(rec.UpstreamID, out) {
 		download.content = func(ctx context.Context) (*http.Response, error) {
@@ -576,20 +751,14 @@ func (s *service) pollVideo(w http.ResponseWriter, r *http.Request, u user) {
 			return s.videoContent(ctx, rec.UpstreamID, key)
 		}
 	}
-	rec.queried(r.Context(), dir, c.videoSpec, out, err, start, download)
-	saveVideoExchange(dir, &generationExchange{Method: "GET", Path: "/videos/" + rec.UpstreamID, HTTP: out.meta.HTTP, Response: out.response, Error: rec.Info.LastQuery.Message})
+	if err == nil && out.Status == "completed" {
+		err = os.MkdirAll(dir, 0700)
+	}
+	rec.queried(ctx, dir, c.videoSpec, out, err, start, download)
+	rec.Parameters.Query = &generationExchange{Method: "GET", Path: "/videos/" + rec.UpstreamID, HTTP: out.meta.HTTP, Response: out.response, Error: rec.Info.LastQuery.Message}
 	if rec.Info.Status == "completed" || rec.Info.Status == "failed" {
-		rec.ProviderElapsedSeconds = s.videoTaskElapsed(r.Context(), c, rec.UpstreamID, rec.Info.Status)
+		rec.ProviderElapsedSeconds = s.videoTaskElapsed(ctx, c, rec.UpstreamID, rec.Info.Status)
 	}
-	if saveVideo(dir, rec) != nil {
-		fail(w, 500, "保存任务状态失败。")
-		return
-	}
-	if d := rec.Info.LastQuery; d.Code != "ok" && d.Code != "failed" {
-		fail(w, 502, d.Message+"。可稍后重新查询，请勿重复生成。")
-		return
-	}
-	respond(w, rec.Info)
 }
 
 // A failed GET must never erase the original submission receipt or the ID needed to query again.
@@ -615,5 +784,12 @@ func (rec *videoRecord) queried(ctx context.Context, dir string, spec videoSpec,
 	rec.Info.LastQuery = &out.meta
 	if code == "ok" || code == "failed" {
 		rec.Info.Status = out.Status
+		if out.Progress != nil && (rec.Info.Progress == nil || *out.Progress > *rec.Info.Progress) {
+			rec.Info.Progress = out.Progress
+		}
+		if out.Status == "completed" {
+			done := 100.0
+			rec.Info.Progress = &done
+		}
 	}
 }

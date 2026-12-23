@@ -2,6 +2,7 @@
   color-scheme: dark;
   --bg: #101011;
   --accent: #ff5637;
+  --picker-radius: 12px;
   --muted: #a4a4a8;
   --gap: 16px;
   --container-max: 1200px;
@@ -156,25 +157,6 @@ main {
 .topbar-right {
   gap: 16px;
   flex-shrink: 0;
-}
-.recent-nav-btn {
-  height: 36px;
-  padding: 0 12px;
-  border-radius: 999px;
-  font-size: 13.5px;
-  font-weight: 500;
-  color: #dcd9e4;
-  gap: 7px;
-}
-.recent-nav-btn svg {
-  color: #c6c3cf;
-}
-.recent-nav-btn:hover {
-  background: rgba(255, 255, 255, 0.09);
-  color: #fff;
-}
-.recent-nav-btn:hover svg {
-  color: #fff;
 }
 .account-menu {
   position: relative;
@@ -659,8 +641,7 @@ main {
 }
 .upload-wrap,
 .upload,
-.option,
-.layout-control {
+.option {
   position: relative;
 }
 .upload {
@@ -724,7 +705,7 @@ textarea::placeholder {
   padding: 0 14px;
   height: 42px;
   border: 1px solid rgba(255, 255, 255, 0.15);
-  border-radius: 12px;
+  border-radius: var(--picker-radius);
   font-size: 13.5px;
   font-weight: 500;
   background: rgba(255, 255, 255, 0.075);
@@ -970,22 +951,6 @@ textarea::placeholder {
 .menu svg {
   color: #ff744f;
 }
-.style-menu {
-  grid-template-columns: repeat(3, 1fr);
-}
-.style-menu button {
-  border: 0;
-  flex-direction: column;
-  gap: 6px;
-  height: auto;
-  padding: 8px;
-  font-size: 12px;
-  background: none;
-}
-.style-menu img {
-  object-fit: cover;
-  border-radius: 8px;
-}
 .collection {
   position: relative;
   width: 100%;
@@ -1037,12 +1002,12 @@ textarea::placeholder {
   color: #ffffff;
 }
 .categories-inline > button[aria-pressed="true"],
-.category-more-btn[aria-pressed="true"] {
+.category-more-btn[data-active="true"] {
   color: #ffffff;
   font-weight: 600;
 }
 .categories-inline > button[aria-pressed="true"]::after,
-.category-more-btn[aria-pressed="true"]::after {
+.category-more-btn[data-active="true"]::after {
   content: "";
   position: absolute;
   left: 0;
@@ -1051,11 +1016,6 @@ textarea::placeholder {
   height: 2px;
   border-radius: 99px;
   background: var(--accent);
-}
-.category-more-wrap {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
 }
 .categories.categories-mobile {
   display: none;
@@ -1631,13 +1591,6 @@ dialog::backdrop {
   .topnav {
     display: none;
   }
-  .recent-nav-btn {
-    height: 32px;
-    padding: 0 10px;
-    font-size: 12.5px;
-    background: rgba(255, 255, 255, 0.08);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-  }
   .avatar img,
   .avatar-guest {
     height: 32px;
@@ -1830,13 +1783,6 @@ dialog::backdrop {
   }
 }
 @media (max-width: 380px) {
-  .recent-nav-btn span {
-    display: none;
-  }
-  .recent-nav-btn {
-    width: 32px;
-    padding: 0;
-  }
   .hero-title {
     font-size: 22px;
   }
@@ -1902,7 +1848,8 @@ dialog::backdrop {
   opacity: 0.5;
   cursor: not-allowed;
 }
-.model-settings select {
+.model-settings .kelo-select {
+  text-align: left;
   width: 100%;
   background: #121213;
   color: inherit;
@@ -1939,36 +1886,6 @@ dialog::backdrop {
   text-overflow: ellipsis;
   overflow: hidden;
 }
-.menu.model-list {
-  width: min(320px, calc(100vw - 58px));
-  max-height: min(40vh, 340px);
-  overflow-y: auto;
-  grid-template-columns: minmax(0, 1fr);
-  overscroll-behavior: contain;
-}
-.combination .menu.model-list {
-  left: 50%;
-  transform: translateX(-50%);
-  width: min(280px, 64vw);
-}
-.model-list button {
-  width: 100%;
-  white-space: normal;
-  text-align: left;
-  overflow-wrap: anywhere;
-}
-.model-list > button {
-  justify-content: flex-start;
-  gap: 8px;
-}
-.model-list small {
-  display: block;
-}
-.model-list span small {
-  padding: 2px 0 0;
-  font-size: 11px;
-}
-
 .dialog-content .generation-error,
 .info .generation-error {
   padding: 14px;
@@ -1985,30 +1902,4 @@ dialog::backdrop {
 }
 .account-form [role="alert"] {
   color: #ff927c;
-}
-
-.combination .image-choices {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 4px;
-  padding: 2px;
-}
-.combination .image-choices button {
-  flex-direction: column;
-  justify-content: center;
-  text-align: center;
-  gap: 2px;
-  padding: 7px 3px;
-  min-height: 36px;
-  line-height: 1.25;
-  font-size: 13px;
-  background: #ffffff09;
-}
-.combination .image-choices button[aria-pressed="true"] {
-  background: #ff704026;
-  color: #ffaf93;
-  box-shadow: inset 0 0 0 1px #ff704080;
-}
-.combination .menu small[role="alert"] {
-  color: #ffad91;
 }

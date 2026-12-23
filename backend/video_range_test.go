@@ -52,8 +52,8 @@ func TestVideoFullTimeline(t *testing.T) {
 
 func TestVideoRangeWorkflow(t *testing.T) {
 	ctx := t.Context()
-	s := service{db: &store{dir: t.TempDir()}}
-	owner := user{ID: "owner"}
+	s := service{db: fixtureStore(t)}
+	owner := user{ID: "u1"}
 	info := videoInfo{ID: randomID(), Status: "completed"}
 	dir := s.videoDir(owner, info.ID)
 	must(t, os.MkdirAll(dir, 0700))
@@ -61,7 +61,7 @@ func TestVideoRangeWorkflow(t *testing.T) {
 	must(t, err)
 	defer f.Close()
 	must(t, storeVideo(ctx, dir, f, &info))
-	must(t, saveVideo(dir, videoRecord{Info: info}))
+	must(t, s.db.insertClip(t.Context(), owner.ID, info))
 	request := func(kind string, first, last int) *httptest.ResponseRecorder {
 		var body bytes.Buffer
 		form := multipart.NewWriter(&body)

@@ -13,8 +13,8 @@ import (
 )
 
 func TestVideoNodePosters(t *testing.T) {
-	s := service{db: &store{dir: t.TempDir()}}
-	owner := user{ID: "alice"}
+	s := service{db: fixtureStore(t)}
+	owner := user{ID: "u1"}
 	file, err := os.Open("../docs/frame-check-48.mp4")
 	must(t, err)
 	defer file.Close()

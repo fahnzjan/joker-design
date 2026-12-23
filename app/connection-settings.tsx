@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Select } from "./kelo/select";
 import { Check, RefreshCw } from "lucide-react";
 import { listModels, modelsForMode, type Model } from "./models";
 
@@ -70,23 +71,14 @@ export function ConnectionSettings({
           </button>
         </div>
         {models.length > 0 && (
-          <select
+          <Select
             aria-label="生图模型"
             disabled={loading}
-            value={selected}
-            onChange={(event) => setSelected(event.target.value)}
-          >
-            {!selected && (
-              <option value="" disabled>
-                请选择模型
-              </option>
-            )}
-            {models.map((item) => (
-              <option key={item.variant} value={item.variant}>
-                {item.label}
-              </option>
-            ))}
-          </select>
+            value={selected || null}
+            placeholder="请选择模型"
+            onChange={setSelected}
+            options={models.map((item) => ({ value: item.variant, label: item.label }))}
+          />
         )}
         {error && <p role="alert">{error}</p>}
         {!models.length && !error && (

@@ -40,7 +40,11 @@ function waitForTask(signal: AbortSignal) {
   });
 }
 
-export async function generate(options: Options, signal: AbortSignal): Promise<Artwork> {
+export async function generate(
+  options: Options,
+  signal: AbortSignal,
+  onProgress: (percent: number, estimated?: boolean) => void,
+): Promise<Artwork> {
   const { reference, prompt, ratio, model, option, variant } = options;
   const headers = { "X-Mira-Request": "image" };
   const common = {
@@ -71,7 +75,8 @@ export async function generate(options: Options, signal: AbortSignal): Promise<A
   const taskId = result.id;
   if (
     taskId &&
-    (response.status === 202 || ["pending", "processing"].includes(result.status ?? ""))
+    (response.status === 202 ||
+      ["pending", "processing", "queued", "in_progress"].includes(result.status ?? ""))
   ) {
     if (!/^[A-Za-z0-9_-]+$/.test(taskId)) throw new Error("服务返回的任务 ID 无效。");
     const deadline = Date.now() + 600000;
@@ -82,6 +87,9 @@ export async function generate(options: Options, signal: AbortSignal): Promise<A
     ) {
       if (Date.now() > deadline)
         throw new Error("等待超时，请联系管理员确认任务状态，避免重复提交。");
+      if (typeof result.progress === "number") onProgress(result.progress);
+      else if (typeof result.estimated_progress === "number")
+        onProgress(result.estimated_progress, true);
       await waitForTask(signal);
       result = await imageResult(await fetch(imageAPI + "/tasks/" + taskId, common));
     }
@@ -99,7 +107,7 @@ export async function generate(options: Options, signal: AbortSignal): Promise<A
     }
   }
   return {
-    id: crypto.randomUUID(),
+    id: taskId && /^mira_[a-f0-9]{48}$/.test(taskId) ? taskId : crypto.randomUUID(),
     title: prompt.slice(0, 22),
     prompt,
     ratio,

@@ -58,6 +58,13 @@ func (db *store) getWorkspace(w http.ResponseWriter, r *http.Request, u user) {
 }
 
 func validWorkspace(dir string, raw json.RawMessage) bool {
+	return validateWorkspace(raw, func(name string) bool {
+		_, err := os.Stat(filepath.Join(dir, name))
+		return err == nil
+	})
+}
+
+func validateWorkspace(raw json.RawMessage, available func(string) bool) bool {
 	var data struct {
 		CurrentID string
 		Items     []struct {
@@ -93,8 +100,7 @@ func validWorkspace(dir string, raw json.RawMessage) bool {
 		if !ok || !assetName.MatchString(name) {
 			return false
 		}
-		_, err := os.Stat(filepath.Join(dir, name))
-		return err == nil
+		return available(name)
 	}
 	ids := map[string]bool{}
 	for _, item := range data.Items {
@@ -141,7 +147,10 @@ func (db *store) saveWorkspace(w http.ResponseWriter, r *http.Request, u user) {
 	var next workspaceSnapshot
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<20))
 	d.DisallowUnknownFields()
-	if d.Decode(&next) != nil || d.Decode(&struct{}{}) != io.EOF || !validWorkspace(dir, next.Workspace) {
+	available := func(name string) bool {
+		return db.ensureMedia(r.Context(), filepath.Join(dir, name)) == nil
+	}
+	if d.Decode(&next) != nil || d.Decode(&struct{}{}) != io.EOF || !validateWorkspace(next.Workspace, available) {
 		fail(w, 400, "画布数据无效或过大。")
 		return
 	}
@@ -177,17 +186,24 @@ func (db *store) uploadWorkspaceAsset(w http.ResponseWriter, r *http.Request, u 
 		fail(w, 400, "图片格式无效。")
 		return
 	}
+	src, err := db.storeWorkspaceImage(u, data)
+	if err != nil {
+		fail(w, 500, "保存图片失败。")
+		return
+	}
+	respond(w, map[string]string{"src": src})
+}
+func (db *store) storeWorkspaceImage(u user, data []byte) (string, error) {
 	sum := sha256.Sum256(data)
 	name := hex.EncodeToString(sum[:])
 	dir := db.workspaceDir(u)
 	path := filepath.Join(dir, name)
 	if _, err := os.Stat(path); os.IsNotExist(err) {
 		if os.MkdirAll(dir, 0700) != nil || writeFile(path, func(w io.Writer) error { _, err := w.Write(data); return err }) != nil {
-			fail(w, 500, "保存图片失败。")
-			return
+			return "", errors.New("保存图片失败")
 		}
 	}
-	respond(w, map[string]string{"src": assetPrefix + name})
+	return assetPrefix + name, nil
 }
 
 func (db *store) workspaceAsset(w http.ResponseWriter, r *http.Request, u user) {
@@ -198,5 +214,10 @@ func (db *store) workspaceAsset(w http.ResponseWriter, r *http.Request, u user) 
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, no-store")
-	http.ServeFile(w, r, filepath.Join(db.workspaceDir(u), name))
+	path := filepath.Join(db.workspaceDir(u), name)
+	if err := db.ensureMedia(r.Context(), path); err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	http.ServeFile(w, r, path)
 }

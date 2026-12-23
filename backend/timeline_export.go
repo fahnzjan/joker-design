@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -78,7 +79,7 @@ func exportSize(resolution string) (int, int) {
 	}
 }
 
-func (s *service) planExport(u user, req exportRequest) (renderPlan, error) {
+func (s *service) planExport(ctx context.Context, u user, req exportRequest) (renderPlan, error) {
 	p := renderPlan{fps: req.FPS}
 	if p.fps == 0 {
 		p.fps = 30
@@ -127,8 +128,8 @@ func (s *service) planExport(u user, req exportRequest) (renderPlan, error) {
 			return p, fmt.Errorf("片段 %d 的素材地址无效，仅支持当前账号的视频。", i+1)
 		}
 		dir := s.videoDir(u, c.SourceID)
-		rec, err := readVideo(dir)
-		if err != nil || rec.Info.ID != c.SourceID || rec.Info.Status != "completed" {
+		info, err := s.db.completedVideo(ctx, u.ID, c.SourceID)
+		if err != nil || info.ID != c.SourceID || info.Status != "completed" {
 			return p, fmt.Errorf("片段 %d 的原视频不存在或尚未就绪。", i+1)
 		}
 		speed, volume := valueOrOne(c.Speed), valueOrOne(c.Volume)
@@ -161,7 +162,7 @@ func (s *service) planExport(u user, req exportRequest) (renderPlan, error) {
 			return p, errors.New("导出包含的替换帧过多，最多 32 帧。")
 		}
 		for frame, asset := range src.Edits {
-			_, ok := parseFrame(frame, rec.Info.Frames)
+			_, ok := parseFrame(frame, info.Frames)
 			name, local := strings.CutPrefix(asset, assetPrefix)
 			if !ok || !(local && assetName.MatchString(name) || strings.HasPrefix(asset, "data:image/png;base64,") || strings.HasPrefix(asset, "data:image/jpeg;base64,")) {
 				return p, errors.New("替换帧编号或图片地址无效。")
@@ -172,7 +173,7 @@ func (s *service) planExport(u user, req exportRequest) (renderPlan, error) {
 			return p, fmt.Errorf("片段 %d 在当前帧率下不足一帧，请提高帧率或延长片段。", i+1)
 		}
 		p.clips = append(p.clips, renderClip{
-			dir: dir, info: rec.Info, edits: src.Edits, in: c.TrimIn, out: c.TrimOut,
+			dir: dir, info: info, edits: src.Edits, in: c.TrimIn, out: c.TrimOut,
 			speed: speed, volume: volume * trackVolume, first: p.frames, end: end,
 		})
 		p.frames = end
@@ -217,10 +218,24 @@ func (s *service) submitExport(w http.ResponseWriter, r *http.Request, u user) {
 		fail(w, 400, "时间轴 JSON 无效或超过 24 MB。")
 		return
 	}
-	plan, err := s.planExport(u, req)
+	plan, err := s.planExport(r.Context(), u, req)
 	if err != nil {
 		fail(w, 400, err.Error())
 		return
+	}
+	if s.db.mirror != nil {
+		for _, clip := range plan.clips {
+			if s.db.ensureMedia(r.Context(), filepath.Join(clip.dir, "source.mp4")) != nil {
+				fail(w, 503, "无法读取视频素材。")
+				return
+			}
+			for _, src := range clip.edits {
+				if name, ok := strings.CutPrefix(src, assetPrefix); ok && s.db.ensureMedia(r.Context(), filepath.Join(s.db.workspaceDir(u), name)) != nil {
+					fail(w, 503, "无法读取替换帧。")
+					return
+				}
+			}
+		}
 	}
 	e := &s.exports
 	e.Lock()

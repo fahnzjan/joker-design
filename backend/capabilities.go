@@ -24,11 +24,12 @@ type imageRule struct {
 }
 
 type profile struct {
-	Count    string      `json:"count,omitempty"`
-	Ratios   []string    `json:"ratios,omitempty"`
-	SizeMode string      `json:"size_mode,omitempty"`
-	Provider string      `json:"provider"`
-	Rules    []imageRule `json:"rules"`
+	Counts   *numberOptions `json:"counts,omitempty"`
+	Count    string         `json:"count,omitempty"`
+	Ratios   []string       `json:"ratios,omitempty"`
+	SizeMode string         `json:"size_mode,omitempty"`
+	Provider string         `json:"provider"`
+	Rules    []imageRule    `json:"rules"`
 }
 
 var pixels = regexp.MustCompile(`^([1-9][0-9]{0,4})x([1-9][0-9]{0,4})$`)
@@ -41,6 +42,9 @@ func (m model) checkProfile() error {
 	p := m.Profile
 	if p == nil {
 		return nil
+	}
+	if p.Counts != nil && len(p.Counts.choices(8)) == 0 {
+		return fmt.Errorf("请配置 1 至 8 张之间的有效生成张数")
 	}
 	if p.Count != "" && p.Count != "one" && p.Count != "omit" {
 		return fmt.Errorf("图片数量字段无效")
@@ -151,6 +155,7 @@ type publicOption struct {
 	Pixels       string  `json:"pixels,omitempty"`
 }
 type publicModel struct {
+	Counts   *numberOptions `json:"counts,omitempty"`
 	ID       string         `json:"id"`
 	Variant  string         `json:"variant"`
 	Provider string         `json:"provider,omitempty"`
@@ -168,6 +173,10 @@ func (m model) public(tokenID string) publicModel {
 		return out
 	}
 	out.Provider = m.Profile.Provider
+	out.Counts = m.Profile.Counts
+	if out.Counts == nil {
+		out.Counts = &numberOptions{Min: 1, Max: 8, Step: 1}
+	}
 	for _, r := range m.Profile.Rules {
 		opt := publicOption{
 			Code: fingerprint(out.Variant, out.Provider, r),

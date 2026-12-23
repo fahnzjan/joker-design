@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -22,9 +23,11 @@ import (
 )
 
 type config struct {
-	VideoReferenceBase string `json:"video_reference_base"`
-	DatabaseURL        string `json:"database_url"`
-	BaseURL            string `json:"base_url"`
+	RedisAddr          string      `json:"redis_addr"`
+	Qiniu              qiniuConfig `json:"qiniu"`
+	VideoReferenceBase string      `json:"video_reference_base"`
+	DatabaseURL        string      `json:"database_url"`
+	BaseURL            string      `json:"base_url"`
 }
 
 func readConfig() (config, error) {
@@ -36,6 +39,9 @@ func readConfig() (config, error) {
 		}
 	} else if !os.IsNotExist(err) {
 		return cfg, err
+	}
+	if v, ok := os.LookupEnv("MIRA_REDIS_ADDR"); ok {
+		cfg.RedisAddr = strings.TrimSpace(v)
 	}
 	if v, ok := os.LookupEnv("MIRA_DATABASE_URL"); ok {
 		cfg.DatabaseURL = v
@@ -65,15 +71,19 @@ func readConfig() (config, error) {
 	return cfg, nil
 }
 
+const generationConcurrency = 8
+
 type service struct {
-	exports    timelineExports
-	references videoReferences
-	market     marketCache
-	db         *store
-	cfg        config
-	client     *http.Client
-	slots      chan struct{}
-	videoSlots chan struct{}
+	exports          timelineExports
+	references       videoReferences
+	market           marketCache
+	db               *store
+	cfg              config
+	client           *http.Client
+	imageSubmissions chan struct{}
+	videoSubmissions chan struct{}
+	videoPolls       chan struct{}
+	videoSlots       chan struct{}
 }
 
 func newService(cfg config, db *store) http.Handler {
@@ -81,14 +91,17 @@ func newService(cfg config, db *store) http.Handler {
 }
 
 func newServiceWithTransport(cfg config, db *store, transport http.RoundTripper) http.Handler {
-	s := &service{db: db, cfg: cfg, slots: make(chan struct{}, 4), client: &http.Client{
-		Transport:     transport,
-		Timeout:       10 * time.Minute,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}
+	s := makeService(cfg, db, transport)
 	mux := http.NewServeMux()
-	s.videoSlots = make(chan struct{}, 2)
+	s.references.recover()
 	s.videoRoutes(mux)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		if db.pool.Ping(r.Context()) != nil {
+			w.WriteHeader(503)
+			return
+		}
+		w.WriteHeader(204)
+	})
 	mux.HandleFunc("GET /session", db.status)
 	mux.HandleFunc("GET /workspace", db.required(false, db.getWorkspace))
 	mux.HandleFunc("POST /workspace", db.required(false, db.saveWorkspace))
@@ -126,6 +139,22 @@ func newServiceWithTransport(cfg config, db *store, transport http.RoundTripper)
 	return http.NewCrossOriginProtection().Handler(mux)
 }
 
+func makeService(cfg config, db *store, transport http.RoundTripper) *service {
+	return &service{
+		db: db, cfg: cfg,
+		references:       videoReferences{dir: filepath.Join(db.dir, "video-references")},
+		imageSubmissions: make(chan struct{}, generationConcurrency),
+		videoSubmissions: make(chan struct{}, generationConcurrency),
+		videoPolls:       make(chan struct{}, generationConcurrency),
+		videoSlots:       make(chan struct{}, 2),
+		client: &http.Client{
+			Transport:     transport,
+			Timeout:       10 * time.Minute,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}
+}
+
 func fail(w http.ResponseWriter, status int, message string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -155,6 +184,10 @@ func (s *service) channels(ctx context.Context, withCredential bool) ([]credenti
 
 func (s *service) handle(w http.ResponseWriter, r *http.Request, u user) {
 	w.Header().Set("Cache-Control", "no-store")
+	if id, ok := strings.CutPrefix(r.PathValue("id"), "mira_"); ok && localVideoID.MatchString(id) {
+		s.imageJobStatus(w, r, u, id)
+		return
+	}
 	tokens, err := s.channels(r.Context(), true)
 	if dbFailed(w, err) {
 		return
@@ -187,7 +220,7 @@ func (s *service) handle(w http.ResponseWriter, r *http.Request, u user) {
 		}
 		path = "/tasks/" + rawTaskID
 	}
-	var body io.Reader
+	var body *bytes.Buffer
 	exchange := &generationExchange{Method: r.Method, Path: path}
 	contentType := ""
 	var meta imageMeta
@@ -195,8 +228,8 @@ func (s *service) handle(w http.ResponseWriter, r *http.Request, u user) {
 	var rule imageRule
 	if r.Method == http.MethodPost {
 		select {
-		case s.slots <- struct{}{}:
-			defer func() { <-s.slots }()
+		case s.imageSubmissions <- struct{}{}:
+			defer func() { <-s.imageSubmissions }()
 		default:
 			fail(w, 429, "当前生成请求较多，请稍后再试。")
 			return
@@ -240,7 +273,11 @@ func (s *service) handle(w http.ResponseWriter, r *http.Request, u user) {
 				refAsset = saved
 			}
 		}
-		err = s.db.addGeneration(r.Context(), generationRecord{
+		var job *generationJob
+		if s.cfg.RedisAddr != "" {
+			job = &generationJob{ID: recordID, UserID: u.ID, Kind: "image", Channel: chosen.ID, Selection: meta.Fields.Option, ContentType: contentType, Payload: body.Bytes()}
+		}
+		err = s.db.addGenerationWithJob(r.Context(), generationRecord{
 			ID:                recordID,
 			Parameters:        generationParameters{Submit: exchange},
 			UserID:            u.ID,
@@ -261,13 +298,35 @@ func (s *service) handle(w http.ResponseWriter, r *http.Request, u user) {
 			ReferenceAsset:    refAsset,
 			CreatedAt:         now,
 			UpdatedAt:         now,
-		})
+		}, job)
 		if dbFailed(w, err) {
 			return
 		}
+		if job != nil {
+			accepted(w, imageResponse{ID: "mira_" + recordID, Status: "pending"})
+			return
+		}
+	}
+	s.executeImage(w, r.Context(), u, recordID, key, exchange, body, contentType)
+}
+
+func (s *service) executeImage(w http.ResponseWriter, ctx context.Context, u user, recordID, key string, exchange *generationExchange, payload *bytes.Buffer, contentType string) {
+	worker, background := w.(*imageJobResponse)
+	// Workers commit the image record and the leased job in one transaction.
+	updateRecord := func(mutate func(*generationRecord)) {
+		if background {
+			mutate(worker.record)
+			worker.updated = true
+			return
+		}
+		s.db.updateGeneration(recordID, mutate)
+	}
+	var body io.Reader
+	if payload != nil {
+		body = payload
 	}
 	recordExchange := func(rec *generationRecord) {
-		if r.Method == http.MethodPost {
+		if exchange.Method == http.MethodPost {
 			rec.Parameters.Submit = exchange
 		} else {
 			rec.Parameters.Query = exchange
@@ -278,7 +337,7 @@ func (s *service) handle(w http.ResponseWriter, r *http.Request, u user) {
 		if recordID == "" {
 			return
 		}
-		s.db.updateGeneration(recordID, func(rec *generationRecord) {
+		updateRecord(func(rec *generationRecord) {
 			exchange.Error = msg
 			recordExchange(rec)
 			rec.Status = "failed"
@@ -289,7 +348,7 @@ func (s *service) handle(w http.ResponseWriter, r *http.Request, u user) {
 			}
 		})
 	}
-	req, err := http.NewRequestWithContext(r.Context(), r.Method, s.cfg.BaseURL+path, body)
+	req, err := http.NewRequestWithContext(ctx, exchange.Method, s.cfg.BaseURL+exchange.Path, body)
 	if err != nil {
 		markFailed("图片服务配置有误。", nil)
 		fail(w, 500, "图片服务配置有误。")
@@ -297,18 +356,24 @@ func (s *service) handle(w http.ResponseWriter, r *http.Request, u user) {
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Accept", "application/json")
-	if contentType != "" {
+	if exchange.Method == http.MethodPost && contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
 	res, err := s.client.Do(req)
 	if err != nil {
-		markFailed("无法连接图片服务，请稍后重试。", nil)
+		if exchange.Method == http.MethodGet && background {
+			return
+		}
+		markFailed("图片服务连接中断，请核对上游记录，勿重复提交。", nil)
 		fail(w, 502, "无法连接图片服务，请稍后重试。")
 		return
 	}
 	defer res.Body.Close()
 	exchange.HTTP = res.StatusCode
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		if exchange.Method == http.MethodGet && background && (res.StatusCode >= 500 || res.StatusCode == 429) {
+			return
+		}
 		if data, err := io.ReadAll(io.LimitReader(res.Body, (1<<20)+1)); err == nil && len(data) <= 1<<20 {
 			exchange.Response = parameterText(data, key)
 		}
@@ -338,11 +403,19 @@ func (s *service) handle(w http.ResponseWriter, r *http.Request, u user) {
 	}
 	exchange.Response = parameterText(data, key)
 	usage, quality, providerElapsed := extractGenerationInfo(data)
-	var out imageResponse
-	if json.Unmarshal(data, &out) != nil || out.Status == "failed" || (out.Error != nil && string(out.Error) != "null") {
+	var reply struct {
+		imageResponse
+		Progress json.RawMessage `json:"progress"`
+	}
+	if json.Unmarshal(data, &reply) != nil || reply.Status == "failed" || (reply.Error != nil && string(reply.Error) != "null") {
 		markFailed("图片服务未能完成任务，请检查模型或更换提示词。", usage)
 		fail(w, 502, "图片服务未能完成任务，请检查模型或更换提示词。")
 		return
+	}
+	out := reply.imageResponse
+	out.Progress = taskProgress(reply.Progress)
+	if background && out.Progress != nil && (worker.job.Progress == nil || *out.Progress > *worker.job.Progress) {
+		worker.job.Progress = out.Progress
 	}
 	out.Error = nil
 	rawUpstreamID := ""
@@ -351,6 +424,18 @@ func (s *service) handle(w http.ResponseWriter, r *http.Request, u user) {
 		out.ID = taskToken(key, u.ID, out.ID)
 	} else {
 		out.ID = ""
+	}
+	encoded, err := json.Marshal(out)
+	if err != nil || bytes.Contains(encoded, []byte(key)) {
+		markFailed("图片服务响应异常。", usage)
+		fail(w, 502, "图片服务响应异常。")
+		return
+	}
+	if background && exchange.Method == http.MethodPost && rawUpstreamID != "" {
+		worker.err = worker.job.recordUpstream(ctx, s.db, rawUpstreamID)
+		if worker.err != nil {
+			return
+		}
 	}
 	if recordID != "" {
 		updateMetadata := func(rec *generationRecord) {
@@ -374,13 +459,13 @@ func (s *service) handle(w http.ResponseWriter, r *http.Request, u user) {
 		}
 		if len(imgs) > 0 {
 			assets, jobs := s.db.archiveImages(recordID, imgs)
-			s.db.updateGeneration(recordID, func(rec *generationRecord) {
+			updateRecord(func(rec *generationRecord) {
 				updateMetadata(rec)
 				rec.Status = "completed"
 				rec.Error = ""
 				rec.Assets = assets
 			})
-			if len(jobs) > 0 {
+			if len(jobs) > 0 && !background {
 				s.archiveRemoteAssets(jobs)
 			}
 		} else {
@@ -392,17 +477,11 @@ func (s *service) handle(w http.ResponseWriter, r *http.Request, u user) {
 					nextStatus = "processing"
 				}
 			}
-			s.db.updateGeneration(recordID, func(rec *generationRecord) {
+			updateRecord(func(rec *generationRecord) {
 				updateMetadata(rec)
 				rec.Status = nextStatus
 			})
 		}
-	}
-	encoded, err := json.Marshal(out)
-	if err != nil || bytes.Contains(encoded, []byte(key)) {
-		markFailed("图片服务响应异常。", usage)
-		fail(w, 502, "图片服务响应异常。")
-		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(res.StatusCode)
@@ -415,10 +494,11 @@ type image struct {
 }
 
 type imageResponse struct {
-	ID     string  `json:"id,omitempty"`
-	Status string  `json:"status,omitempty"`
-	Data   []image `json:"data,omitempty"`
-	Result *struct {
+	Progress *float64 `json:"progress,omitempty"`
+	ID       string   `json:"id,omitempty"`
+	Status   string   `json:"status,omitempty"`
+	Data     []image  `json:"data,omitempty"`
+	Result   *struct {
 		Images []image `json:"images"`
 	} `json:"result,omitempty"`
 	Error json.RawMessage `json:"error,omitempty"`
@@ -431,14 +511,28 @@ func main() {
 }
 
 func run() error {
-	if len(os.Args) > 2 || (len(os.Args) == 2 && os.Args[1] != "import-json") {
-		return errors.New("用法: go run . [import-json]")
+	if len(os.Args) == 3 && os.Args[1] == "sync-media" && os.Args[2] == "--dry-run" {
+		return (&mediaMirror{root: "data"}).sync(context.Background())
+	}
+	if len(os.Args) > 2 || (len(os.Args) == 2 && os.Args[1] != "worker" && os.Args[1] != "import-json" && os.Args[1] != "sync-media") {
+		return errors.New("用法: go run . [worker | import-json | sync-media [--dry-run]]")
 	}
 	cfg, err := readConfig()
 	if err != nil {
 		return err
 	}
-	ctx := context.Background()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cloud, err := newKodo(cfg.Qiniu)
+	if err != nil {
+		return err
+	}
+	if len(os.Args) == 2 && os.Args[1] == "sync-media" {
+		if cloud == nil {
+			return errors.New("尚未配置七牛云私有空间和密钥，未上传")
+		}
+		return (&mediaMirror{root: "data", cloud: cloud}).sync(ctx)
+	}
 	pool, err := database.Open(ctx, cfg.DatabaseURL)
 	if err != nil {
 		return err
@@ -446,6 +540,9 @@ func run() error {
 	defer pool.Close()
 	if err = database.Migrate(ctx, pool); err != nil {
 		return err
+	}
+	if len(os.Args) == 2 && os.Args[1] == "worker" {
+		return makeService(cfg, &store{pool: pool, dir: "data"}, nil).runWorker(ctx)
 	}
 	if len(os.Args) == 2 {
 		if err = importJSON(ctx, pool, "data"); err != nil {
@@ -457,6 +554,10 @@ func run() error {
 	db, err := openStore(ctx, pool, "data")
 	if err != nil {
 		return err
+	}
+	if cloud != nil {
+		db.mirror = &mediaMirror{root: db.dir, cloud: cloud}
+		go db.mirror.run(ctx)
 	}
 	addr := os.Getenv("MIRA_LISTEN")
 	if addr == "" {
