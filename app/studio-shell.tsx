@@ -43,6 +43,7 @@ import {
 } from "lucide-react";
 import { defaultBoardTitle, type SavedBoard } from "./workspace";
 import { BrandMark } from "./brand-mark";
+import jokerWordmark from "./joker-wordmark.png";
 import type { Collection } from "./collection";
 import type { Composer } from "./composer";
 import type { PresetStyles } from "./preset-styles";
@@ -796,11 +797,24 @@ function Studio({
                   <ArrowLeft size={19} aria-hidden="true" />
                 </button>
               )}
-              <Link className="brand" aria-label="小丑创作首页" prefetch={false} href="/">
+              <Link
+                className="brand"
+                aria-label={canvas ? "小丑创作首页" : "小丑设计首页"}
+                prefetch={false}
+                href="/"
+              >
                 {canvas ? (
                   <BrandMark size={26} />
                 ) : (
-                  <span className="topbar-wordmark">小丑创作</span>
+                  <Image
+                    className="topbar-wordmark"
+                    src={jokerWordmark}
+                    width={144}
+                    height={48}
+                    alt="小丑设计"
+                    loading="eager"
+                    draggable={false}
+                  />
                 )}
               </Link>
               {canvas ? (

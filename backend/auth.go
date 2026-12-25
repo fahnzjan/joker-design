@@ -236,7 +236,7 @@ func (db *store) login(w http.ResponseWriter, r *http.Request) {
 			return user{}, err
 		}
 		if !equal(passwordHash(in.Password, a.Salt), a.Hash) || a.Disabled || a.Admin != adminRoute(r) {
-			return user{}, rejection{401, "账号或密码错误，或此账号无法在这里登录。"}
+			return user{}, rejection{401, "登录失败，请检查用户名和密码。"}
 		}
 		return a.user, nil
 	})

@@ -99,13 +99,9 @@ svg {
     filter 0.2s;
 }
 .brand .topbar-wordmark {
-  font-size: 20px;
-  font-weight: 800;
-  line-height: 1.2;
-  letter-spacing: 0.03em;
-  background: linear-gradient(110deg, #fff 10%, #fff4ec 46%, #ff8147 54%, #ffca74);
-  background-clip: text;
-  color: transparent;
+  /* Offset the transparent padding so the artwork aligns with the page gutter. */
+  margin-inline: -6px -4px;
+  height: auto;
   filter: drop-shadow(0 2px 10px #12040299);
 }
 .brand:hover .brand-mark {
@@ -1053,6 +1049,9 @@ textarea::placeholder {
   border-radius: 10px;
   background: #1c1c1e;
 }
+.layout-button > span {
+  justify-content: center;
+}
 .categories {
   display: flex;
   align-items: center;
@@ -1586,7 +1585,8 @@ dialog::backdrop {
     height: 28px;
   }
   .brand .topbar-wordmark {
-    font-size: 17px;
+    width: 120px;
+    margin-inline: -5px -3px;
   }
   .topnav {
     display: none;
